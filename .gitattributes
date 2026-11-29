@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.ps1 text eol=crlf
+# Third-party files that must stay byte for byte as published (see driver/README.md).
+driver/x64/** -text
+driver/LICENSE-GPL.md -text
+driver/LICENSE-MPL.txt -text
+*.ico binary
+*.png binary
