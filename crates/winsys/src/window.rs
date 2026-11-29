@@ -4,11 +4,12 @@
 
 use std::ffi::OsStr;
 
-use windows::Win32::Foundation::WAIT_OBJECT_0;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, IsIconic, IsWindowVisible, MB_ICONERROR, MB_OK, MessageBoxW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    WM_CLOSE, WM_ENDSESSION,
 };
 use windows::core::PCWSTR;
 
@@ -51,6 +52,49 @@ impl Window {
         let found = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) }.ok()?;
         (!found.is_invalid()).then_some(Self(found.0 as isize))
     }
+}
+
+/// The identifier of this module's window subclass.
+const END_SUBCLASS: usize = 0x6753;
+
+/// What [`Window::on_end_request`] installed: the callback, kept for the life of the process.
+type EndCallback = Box<dyn Fn()>;
+
+impl Window {
+    /// Calls `end` on the window's own thread when Windows asks the app to end: the session is
+    /// ending (sign-out, shutdown) or the Restart Manager wants the app closed for an installer
+    /// (`WM_ENDSESSION`), or the window is asked to close while it is hidden (`WM_CLOSE`, which
+    /// is what `taskkill` and the Restart Manager send next).
+    ///
+    /// A hidden window draws no frames and cannot act on such a request the usual way. And an
+    /// app that ignores the Restart Manager gets its helper windows closed one by one, which
+    /// leaves it running without its notification-area icon. So `end` should release what the
+    /// app holds and exit the process.
+    ///
+    /// Must be called on the thread that created the window. The callback is never freed.
+    pub fn on_end_request(self, end: impl Fn() + 'static) {
+        let callback: *mut EndCallback = Box::into_raw(Box::new(Box::new(end)));
+        // SAFETY: called on the window's thread (the caller's contract); the procedure matches the
+        // expected signature; `callback` stays allocated for the life of the process.
+        let installed = unsafe { SetWindowSubclass(self.hwnd(), Some(end_request_proc), END_SUBCLASS, callback as usize) };
+        if !installed.as_bool() {
+            log::warn!("the window could not be watched for end-of-session requests");
+            // SAFETY: the pointer came from `Box::into_raw` above and was not handed to Windows.
+            drop(unsafe { Box::from_raw(callback) });
+        }
+    }
+}
+
+unsafe extern "system" fn end_request_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, data: usize) -> LRESULT {
+    // SAFETY: a plain query about the window this procedure was called for.
+    let hidden = || !unsafe { IsWindowVisible(hwnd) }.as_bool();
+    if (message == WM_ENDSESSION && wparam.0 != 0) || (message == WM_CLOSE && hidden()) {
+        // SAFETY: `data` is the pointer `on_end_request` registered, which is never freed.
+        let callback = unsafe { &*(data as *const EndCallback) };
+        callback();
+    }
+    // SAFETY: forwards the message this procedure was called with to the next procedure in the chain.
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
 /// Proof that this is the only running instance. Dropping it lets the next one start.

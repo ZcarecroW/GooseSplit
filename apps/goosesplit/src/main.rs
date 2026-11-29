@@ -84,6 +84,7 @@ fn main() -> ExitCode {
     {
         let (quit, hwnd, repaint) = (quit.clone(), hwnd.clone(), repaint.clone());
         goosesplit_winsys::window::on_signal(QUIT_SIGNAL, move || {
+            log::info!("goosesplit: asked to quit by another process");
             quit.store(true, Ordering::Relaxed);
             // The window notices the flag in its next frame; a hidden window draws none, so show it.
             if let Some(window) = window_of(&hwnd) {
@@ -130,6 +131,10 @@ fn main() -> ExitCode {
             let config = goosesplit_engine::config_file(std::env::var_os("APPDATA").map(PathBuf::from));
             let shared = Arc::new(Mutex::new(Controller::open(config, backend)));
             *controller_slot.borrow_mut() = Some(shared.clone());
+            if let Some(window) = window_of(&creator_hwnd) {
+                let ending = shared.clone();
+                window.on_end_request(move || end_now(&ending));
+            }
             tick_while_hidden(shared.clone(), creator_hwnd.clone());
             let made = Tray::new(&shared, &creator_hwnd, &creator_quit, &cc.egui_ctx);
             let mut services = services(&creator_hwnd, &creator_quit, made.is_some());
@@ -143,11 +148,13 @@ fn main() -> ExitCode {
             Ok(Box::new(app))
         }),
     );
+    log::info!("goosesplit: the window closed");
     drop(tray.borrow_mut().take());
     // The window is gone; let go of the driver before the process ends.
     if let Some(controller) = controller.borrow_mut().take() {
         controller.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).shutdown();
     }
+    log::info!("goosesplit: the driver is released, exiting");
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -173,6 +180,19 @@ fn quit_running() -> ExitCode {
     }
     eprintln!("error: GooseSplit did not close in time");
     ExitCode::FAILURE
+}
+
+/// Windows is ending the session, or an installer wants the app closed: release the driver and
+/// leave at once. There is no time for the window's own way out, and a hidden window has none.
+fn end_now(controller: &Arc<Mutex<Controller>>) -> ! {
+    log::info!("goosesplit: asked to end by Windows; releasing the driver");
+    // Busy only while a file dialog is open on this same thread; then the driver stays as it is
+    // and the next start resets it.
+    if let Ok(mut controller) = controller.try_lock() {
+        controller.shutdown();
+    }
+    log::info!("goosesplit: the driver is released, exiting");
+    std::process::exit(0)
 }
 
 /// A hidden window draws no frames, and the controller's upkeep (a configuration changed by the

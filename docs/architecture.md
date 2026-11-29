@@ -49,7 +49,7 @@ The side effect is documented in the README: with the flag cleared, any program 
 
 ### Leaving things as they were
 
-- Shutdown resets the driver (filters removed, process list forgotten) before the device handle is closed. Without the agent nobody would update the addresses, so the driver must not stay engaged.
+- Shutdown resets the driver (filters removed, process list forgotten) before the device handle is closed. That holds for every way out: quitting, `--quit`, and Windows asking the app to end (sign-out, shutdown, or the Restart Manager on behalf of an installer). The last one arrives as `WM_ENDSESSION`, or `WM_CLOSE` on the hidden window; `winsys::window::Window::on_end_request` catches both, because a hidden window draws no frames and an app that ignores the Restart Manager gets its helper windows closed and loses its notification-area icon. Without the agent nobody would update the addresses, so the driver must not stay engaged.
 - The driver is never unloaded without a successful reset: an initialized driver that is unloaded leaves callbacks registered and can crash Windows.
 - The driver's filters go into two Windows Filtering Platform sublayers the agent creates. They are soft permits and blocks for excluded apps only, so Windows Firewall and any other firewall keep the last word.
 
@@ -91,4 +91,5 @@ The driver, administrator rights and a VPN connection cannot be part of `cargo t
 - child processes of an excluded program are excluded;
 - quitting (window, notification area, `--quit`) leaves the driver reset and the route flag restored; so does the first orderly exit after a hard kill;
 - `--minimized` starts hidden; a second start shows the window;
-- "Start with Windows" creates and removes the scheduled task.
+- "Start with Windows" creates and removes the scheduled task;
+- the MSI installs, upgrades over the running (hidden) app within seconds and without asking for a restart, keeping driver and rules, and uninstalls leaving nothing but the configuration file. `RmShutdown` from the Restart Manager API on the app's exe must return 0.

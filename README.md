@@ -81,8 +81,8 @@ The desktop app picks up configuration changes made by the CLI within a few seco
 - **DNS lookups of excluded apps still go through the VPN's DNS server.** Windows resolves names in a shared service, not in the app. An app with its own DNS-over-HTTPS (most browsers) resolves directly.
 - **IPv6**: GooseVPN does not tunnel IPv6 at all, with or without GooseSplit.
 - **Excluded apps cannot reach `localhost` over UDP unless they bind explicitly, and multicast reception can break.** These are [limits of the driver](https://github.com/mullvad/win-split-tunnel#limitations).
-- **If GooseSplit is killed** instead of closed, the driver keeps excluding with the last known addresses until the next start or a reboot. The next orderly exit restores everything.
-- **Tested** with GooseVPN 5.0.0.9 over IKEv2 on Windows 11 (x64). GooseVPN's OpenVPN mode and other VPNs are detected but have not been tested; whether GooseVPN's kill switch ever blocks excluded apps has not been tested under every setting.
+- **If GooseSplit is killed** instead of closed, the driver keeps excluding with the last known addresses until the next start or a reboot. The next orderly exit restores everything. Signing out, shutting down and installers that ask the app to close are orderly exits: the app releases the driver first.
+- **Tested** with GooseVPN 5.0.0.9 over IKEv2 on Windows 11 (x64), including installing, upgrading over the running app and uninstalling with the MSI. GooseVPN's OpenVPN mode and other VPNs are detected but have not been tested; whether GooseVPN's kill switch ever blocks excluded apps has not been tested under every setting.
 
 ## Build
 

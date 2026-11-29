@@ -160,6 +160,7 @@ impl App {
 
     /// Really quits (the close button only hides the window when there is a notification-area icon).
     pub fn quit(&mut self, ctx: &egui::Context) {
+        log::info!("goosesplit: quitting, closing the window");
         self.quitting = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -213,6 +214,9 @@ impl App {
         }
         if self.services.quit_requested.as_ref().is_some_and(|flag| flag.swap(false, Ordering::Relaxed)) {
             self.quit(ctx);
+        } else if self.quitting {
+            // A close command sent in a pass without a shown window can be lost: ask until it takes.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if ctx.input(|input| input.viewport().close_requested()) && !self.quitting {
             match &self.services.hide {
