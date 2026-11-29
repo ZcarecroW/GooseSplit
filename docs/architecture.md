@@ -9,7 +9,7 @@ GooseSplit has three jobs: remember which apps the user wants outside the VPN, k
 | L0 | `core` | The configuration: profiles, rules, settings. The versioned, bounded file format | serde, thiserror |
 | L1 | `engine` | `Session` (configuration, selection, snapshot undo) and the command catalog | L0 |
 | L1 | `splitdrv` | The driver agent: service install, device IOCTLs, adapter discovery, the agent thread | Windows APIs |
-| L1 | `winsys` | Read-only views of Windows: running apps, Store apps, icons, firewall rules, connections, autostart, the connection probe | L0, Windows APIs |
+| L1 | `winsys` | Views of Windows: running apps, Store apps, icons, fonts, firewall rules, connections; and the few things it changes: autostart, the update (HTTPS through WinHTTP, download, the hand-over to Windows Installer), the connection probe | L0, Windows APIs |
 | L2 | `ui-egui` | The window, and `Controller` + `Backend`, the app without a window | L0–L1, egui |
 | top | `goosesplit`, `goosesplit-cli`, `goosesplit-probe`, `xtask` | Binaries | anything |
 
@@ -36,6 +36,12 @@ The driver needs to be told three things, and told again when they change:
 1. **Every running process with its parent** (once, when the agent attaches). From then on the driver follows process creation itself and passes the "excluded" mark from parent to child.
 2. **Which programs** to exclude, as NT device paths (`\Device\HarddiskVolume4\…`).
 3. **The addresses** of the tunnel adapter and of the adapter that reaches the internet directly.
+
+### Dual-stack sockets
+
+Java and .NET programs open one IPv6 socket for both families and reach IPv4 servers through it (`::ffff:a.b.c.d`). Windows asks the driver about such a connection on the IPv6 *connect-redirect* layer, but authorises it on the IPv4 layer. The driver only puts filters on the IPv6 layers when it has IPv6 addresses. Without them, a dual-stack connection is never moved, stays on the tunnel, and the driver's own "no tunnel traffic for excluded apps" filter refuses it: the program sees `WSAEACCES` ("permission denied") and gets no connection at all. JDownloader showed this.
+
+So `net::driver_addresses` always fills the IPv6 slots: the direct adapter gets its IPv4 address in IPv6 form, the tunnel its own IPv6 address or its IPv4 address in IPv6 form. A dual-stack socket is then moved to `::ffff:<direct IPv4>` and leaves through the direct adapter. The price: native IPv6 from excluded programs fails, and they fall back to IPv4.
 
 `splitdrv::agent` is one thread that owns the open device and does exactly this. It wakes on a new plan, on a network change notification from Windows, on a driver event, and every few seconds as a safety net. It publishes a `Status` (driver state, the two adapters, the excluded processes, a log) that the window and the CLI read.
 
@@ -83,11 +89,33 @@ Turning rules into programs is `winsys::resolve`: a program rule is its path, a 
 
 `goosesplit-probe.exe` asks an IP echo service for the public address through an unbound socket. The backend keeps this helper on the driver's list at all times. "Test connection" compares the helper's answer with the answer the app itself gets: the app is not excluded, the helper is. Two different addresses prove that the driver redirects, that the direct adapter has a route, and that no firewall is in the way.
 
+## Updates
+
+`winsys::update` asks GitHub for the newest release (`/releases/latest`, which never names a draft or pre-release), takes it only if it carries `goosesplit-<version>-windows-x64.msi` and `SHA256SUMS.txt` at this repository's download addresses, downloads the MSI through WinHTTP (Windows' certificate checks and proxy settings, no TLS library of our own) and checks it against the checksum list. The installer is written to `Program Files\GooseSplit\updates`, where only administrators can write, because an elevated process will run it.
+
+The hand-over:
+
+```text
+ app (elevated)                      update helper (copy of goosesplit.exe)        Windows Installer
+ ──────────────                      ──────────────────────────────────────        ─────────────────
+ copies itself to updates\, starts ─► waits until the app's instance is free
+ closes (resets the driver)           runs msiexec /i … /qn /norestart ──────────► replaces the files
+                                      starts goosesplit.exe --after-update <code> [--minimized]
+ new app: says how it went, deletes the downloaded files
+```
+
+`Controller::upkeep_updates` decides when: a check a minute after the start and every 12 hours; with "install automatically" a download at once and the installation while the window is hidden; otherwise only what the user clicks. A hidden window draws no frames, so the upkeep thread closes it the way Windows does at sign-out (`Window::close`, then `on_end_request`). After a failed installation the automatic mode waits for the user until the next start, so a broken installer is not run again and again. Only a copy installed with the MSI (in `Program Files\GooseSplit`) updates itself.
+
+## Text and icons
+
+Text is drawn in Windows' own Segoe UI and Consolas (`winsys::fonts`), which carry hinting instructions, with egui's hinting on and every glyph on a whole pixel. Each icon exists twice, drawn for a 24-pixel grid (Nucleo Core) and a 16-pixel grid (Nucleo Classic); `icons.rs` rasterises the one that fits the pixel size, at exactly that size, and paints it on whole pixels. Icon sizes in `theme.rs` are grid sizes. A line icon scaled to any other size smears its strokes across two pixels.
+
 ## What is not automated
 
 The driver, administrator rights and a VPN connection cannot be part of `cargo test`. These are checked by hand, with a real VPN, before a release:
 
-- an excluded program gets the direct address, a normal one the VPN's, over HTTP and HTTPS;
+- an excluded program gets the direct address, a normal one the VPN's, over HTTP and HTTPS, with IPv4 sockets (curl) and dual-stack sockets (a Java program: `java T.java` from a JDK connecting with `new Socket()`);
+- an update from the previous release: the app downloads, closes, Windows Installer runs and the new version starts with a notice;
 - child processes of an excluded program are excluded;
 - quitting (window, notification area, `--quit`) leaves the driver reset and the route flag restored; so does the first orderly exit after a hard kill;
 - `--minimized` starts hidden; a second start shows the window;

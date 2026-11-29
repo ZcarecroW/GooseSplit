@@ -10,6 +10,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::mpsc::Sender;
 
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, HANDLE};
+
+use crate::driver::Addresses;
 use windows::Win32::NetworkManagement::IpHelper::{
     CancelMibChangeNotify2, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
     GetAdaptersAddresses, GetIpInterfaceEntry, IP_ADAPTER_ADDRESSES_LH, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
@@ -247,6 +249,32 @@ pub fn pick_internet<'a>(adapters: &'a [Adapter], tunnel: Option<&Adapter>) -> O
         .min_by_key(|adapter| (!adapter.gateway_v4, adapter.metric_v4))
 }
 
+/// The addresses to give the driver for a tunnel and the adapter that goes around it.
+///
+/// Java and .NET programs open one IPv6 socket for IPv4 and IPv6 alike (a "dual-stack" socket).
+/// The driver moves such a socket's connections on its IPv6 layer, which it only watches when it
+/// has IPv6 addresses. Without them the connection stays on the tunnel, where the driver's own
+/// filter refuses it: the program sees "permission denied" and gets no connection at all.
+///
+/// So the IPv6 slots always get an address. The direct adapter's is its IPv4 address in IPv6 form
+/// (`::ffff:a.b.c.d`): a dual-stack socket moved there reaches IPv4 servers through the direct
+/// adapter. The tunnel's is its own IPv6 address if it has one, else its IPv4 address in IPv6
+/// form. Excluded programs then go around the VPN over IPv4 only; native IPv6 fails for them and
+/// they fall back to IPv4, as they do on any network without IPv6.
+pub fn driver_addresses(tunnel: &Adapter, internet: &Adapter) -> Addresses {
+    let internet_v4 = internet.ipv4.filter(|_| internet.gateway_v4);
+    match (tunnel.ipv4, internet_v4) {
+        (Some(tunnel_v4), Some(internet_v4)) => Addresses {
+            tunnel_v4: Some(tunnel_v4),
+            tunnel_v6: Some(tunnel.ipv6.unwrap_or(tunnel_v4.to_ipv6_mapped())),
+            internet_v4: Some(internet_v4),
+            internet_v6: Some(internet_v4.to_ipv6_mapped()),
+        },
+        // Not both on IPv4: the IPv6 addresses are all there is to go by.
+        _ => Addresses { tunnel_v4: tunnel.ipv4, tunnel_v6: tunnel.ipv6, internet_v4, internet_v6: internet.ipv6.filter(|_| internet.gateway_v6) },
+    }
+}
+
 fn interface_row(if_index: u32, v6: bool) -> io::Result<MIB_IPINTERFACE_ROW> {
     let mut row = MIB_IPINTERFACE_ROW { Family: if v6 { AF_INET6 } else { AF_INET }, InterfaceIndex: if_index, ..Default::default() };
     // SAFETY: `row` is a valid, writable row with the family and the index filled in, as the call requires.
@@ -411,6 +439,35 @@ mod tests {
         ];
         assert_eq!(pick_tunnel(&adapters, &TunnelSelector::Auto), None);
         assert_eq!(pick_tunnel(&adapters, &TunnelSelector::Named("Ethernet 2".to_owned())), None);
+    }
+
+    #[test]
+    fn the_driver_always_gets_ipv6_addresses_so_that_dual_stack_sockets_are_moved_too() {
+        // Found with JDownloader (Java): without IPv6 addresses the driver left its IPv6 layer
+        // alone, and every connection of a dual-stack socket was refused on the tunnel.
+        let adapters = goose_ikev2();
+        let tunnel = pick_tunnel(&adapters, &TunnelSelector::Auto).unwrap().clone();
+        let mut internet = pick_internet(&adapters, Some(&tunnel)).unwrap().clone();
+        let addresses = driver_addresses(&tunnel, &internet);
+        assert_eq!(addresses.tunnel_v4, tunnel.ipv4);
+        assert_eq!(addresses.internet_v4, internet.ipv4);
+        assert_eq!(addresses.tunnel_v6, tunnel.ipv4.map(|ip| ip.to_ipv6_mapped()));
+        assert_eq!(addresses.internet_v6, internet.ipv4.map(|ip| ip.to_ipv6_mapped()));
+
+        // A real IPv6 address of the direct adapter would take dual-stack IPv4 connections to an
+        // IPv6 source; the tunnel's own IPv6 address is what its traffic really uses.
+        let mut tunnel_v6 = tunnel.clone();
+        tunnel_v6.ipv6 = Some("fd00::2".parse().unwrap());
+        internet.ipv6 = Some("2001:db8::20".parse().unwrap());
+        internet.gateway_v6 = true;
+        let addresses = driver_addresses(&tunnel_v6, &internet);
+        assert_eq!(addresses.tunnel_v6, tunnel_v6.ipv6);
+        assert_eq!(addresses.internet_v6, internet.ipv4.map(|ip| ip.to_ipv6_mapped()));
+
+        // Without IPv4 on the direct adapter its IPv6 address is all there is.
+        internet.ipv4 = None;
+        let addresses = driver_addresses(&tunnel_v6, &internet);
+        assert_eq!((addresses.internet_v4, addresses.internet_v6), (None, internet.ipv6));
     }
 
     #[test]

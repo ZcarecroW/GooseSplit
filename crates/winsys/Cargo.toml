@@ -19,6 +19,9 @@ undocumented_unsafe_blocks = "deny"
 [dependencies]
 goosesplit-core.workspace = true
 log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 socket2.workspace = true
 windows = { workspace = true, features = [
     "ApplicationModel",
@@ -32,6 +35,7 @@ windows = { workspace = true, features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Networking_NetworkListManager",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Authentication_Identity",
     "Win32_Storage_FileSystem",

@@ -15,7 +15,7 @@ use goosesplit_splitdrv::DriverState;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::backend::Loadable;
+use crate::backend::{Loadable, UpdateState};
 use crate::controller::Controller;
 use crate::dialogs::Dialog;
 use crate::i18n::{tr, trf};
@@ -189,9 +189,10 @@ impl App {
         ctx.request_repaint_after(HEARTBEAT);
         let controller = self.controller.clone();
         let mut c = Self::lock(&controller);
+        c.window_visible = true;
         c.tick();
-        for (exe, icon) in c.live.icons.drain(..) {
-            icons::store_app_icon(ctx, &exe, icon.as_ref());
+        for (exe, pixels, icon) in c.live.icons.drain(..) {
+            icons::store_app_icon(ctx, &exe, pixels, icon.as_ref());
         }
         let now = ctx.input(|input| input.time);
         for (message, error) in c.live.notices.drain(..) {
@@ -212,7 +213,9 @@ impl App {
         if self.dialog.is_none() {
             menus::shortcuts(self, &mut c, ctx);
         }
-        if self.services.quit_requested.as_ref().is_some_and(|flag| flag.swap(false, Ordering::Relaxed)) {
+        let quit_asked = self.services.quit_requested.as_ref().is_some_and(|flag| flag.swap(false, Ordering::Relaxed));
+        // The update helper waits for this app to close before it installs the new version.
+        if quit_asked || (c.restart_requested() && !self.quitting) {
             self.quit(ctx);
         } else if self.quitting {
             // A close command sent in a pass without a shown window can be lost: ask until it takes.
@@ -240,18 +243,24 @@ impl App {
         let bar = |id: &'static str, height: f32| egui::Panel::top(id).exact_size(height).resizable(false).frame(chrome);
         bar("title-bar", t.size.bar_title).show(ui, |ui| self.title_bar(c, ui, &t));
         bar("toolbar", t.size.bar_options).show(ui, |ui| self.toolbar(c, ui, &t));
-        if let Some((tone, text, action)) = attention(c) {
+        if let Some((tone, text, actions)) = attention(c) {
             egui::Panel::top("banner").resizable(false).frame(Frame::NONE).show(ui, |ui| {
-                if widgets::banner(ui, tone, &text, action.map(|(label, _)| tr(label))) {
-                    match action.map(|(_, action)| action) {
-                        Some(Attention::InstallDriver) => c.backend.install_driver(),
-                        Some(Attention::Retry) => c.backend.refresh(),
-                        Some(Attention::ShowFirewall) => {
-                            self.ui.show_dock = true;
-                            self.ui.dock_tab = DockTab::Firewall;
-                        }
-                        None => {}
+                let labels: Vec<&str> = actions.iter().map(|(label, _)| tr(label)).collect();
+                match widgets::banner(ui, tone, &text, &labels).and_then(|index| actions.get(index)).map(|(_, action)| *action) {
+                    Some(Attention::InstallDriver) => c.backend.install_driver(),
+                    Some(Attention::Retry) => c.backend.refresh(),
+                    Some(Attention::ShowFirewall) => {
+                        self.ui.show_dock = true;
+                        self.ui.dock_tab = DockTab::Firewall;
                     }
+                    Some(Attention::InstallUpdate) => c.install_update(),
+                    Some(Attention::ReleasePage) => {
+                        if let (Some(open), Some(release)) = (&self.services.open_url, c.live.update.release()) {
+                            open(&release.page);
+                        }
+                    }
+                    Some(Attention::DismissUpdate) => c.dismissed_update = c.live.update.release().map(|release| release.version),
+                    None => {}
                 }
             });
         }
@@ -415,10 +424,14 @@ enum Attention {
     InstallDriver,
     Retry,
     ShowFirewall,
+    InstallUpdate,
+    ReleasePage,
+    DismissUpdate,
 }
 
-/// A banner: how it is coloured, what it says, and the button it offers (label, action).
-type Notice = (Tone, String, Option<(&'static str, Attention)>);
+/// A banner: how it is coloured, what it says, and the buttons it offers (label, action), the
+/// main one first.
+type Notice = (Tone, String, Vec<(&'static str, Attention)>);
 
 /// The one thing the user most needs to know right now, if anything.
 fn attention(c: &Controller) -> Option<Notice> {
@@ -428,37 +441,84 @@ fn attention(c: &Controller) -> Option<Notice> {
             return Some((
                 Tone::Warn,
                 tr("GooseSplit is not running as administrator, so it cannot control the driver. Restart it as administrator.").to_owned(),
-                None,
+                Vec::new(),
             ));
         }
         DriverState::NotInstalled => {
             let text = tr("The split tunnel driver is not installed yet. Without it no app can go around the VPN.");
-            return Some((Tone::Info, text.to_owned(), Some(("Install driver", Attention::InstallDriver))));
+            return Some((Tone::Info, text.to_owned(), vec![("Install driver", Attention::InstallDriver)]));
         }
         DriverState::Conflict(owner) => {
             let text = trf("{owner} has the split tunnel driver loaded. Close or uninstall it to use GooseSplit.", &[("owner", owner)]);
-            return Some((Tone::Bad, text, Some(("Try again", Attention::Retry))));
+            return Some((Tone::Bad, text, vec![("Try again", Attention::Retry)]));
         }
-        DriverState::Failed(why) => return Some((Tone::Bad, why.clone(), Some(("Try again", Attention::Retry)))),
+        DriverState::Failed(why) => return Some((Tone::Bad, why.clone(), vec![("Try again", Attention::Retry)])),
         DriverState::Unknown | DriverState::Ready | DriverState::Engaged => {}
+    }
+    if let Some(notice) = update_notice(c) {
+        return Some(notice);
     }
     if status.driver == DriverState::Unknown {
         return None;
     }
     if status.tunnel.is_none() {
-        return Some((Tone::Info, tr("No VPN connection found. The rules take effect as soon as the VPN connects.").to_owned(), None));
+        return Some((Tone::Info, tr("No VPN connection found. The rules take effect as soon as the VPN connects.").to_owned(), Vec::new()));
     }
     if status.internet.is_none() {
-        return Some((Tone::Warn, tr("No direct connection found beside the VPN, so there is nowhere to send excluded apps.").to_owned(), None));
+        return Some((
+            Tone::Warn,
+            tr("No direct connection found beside the VPN, so there is nowhere to send excluded apps.").to_owned(),
+            Vec::new(),
+        ));
     }
     if let Loadable::Ready(firewall) = &c.live.firewall {
         let blocked = firewall.blocked().len();
         if blocked > 0 && c.enabled() {
             let text = trf("Windows Firewall blocks {n} excluded program(s) on the direct connection.", &[("n", &blocked)]);
-            return Some((Tone::Warn, text, Some(("Show", Attention::ShowFirewall))));
+            return Some((Tone::Warn, text, vec![("Show", Attention::ShowFirewall)]));
         }
     }
     None
+}
+
+/// The banner for a new version, unless the user put it away for this version.
+fn update_notice(c: &Controller) -> Option<Notice> {
+    let release = c.live.update.release()?;
+    let version = release.version.to_string();
+    let put_away = c.dismissed_update == Some(release.version);
+    let notice = match &c.live.update {
+        UpdateState::Available(_) if put_away => return None,
+        UpdateState::Available(_) if c.updates_itself() => (
+            Tone::Info,
+            trf("GooseSplit {version} is available.", &[("version", &version)]),
+            vec![("Install", Attention::InstallUpdate), ("What's new", Attention::ReleasePage), ("Not now", Attention::DismissUpdate)],
+        ),
+        UpdateState::Available(_) => (
+            Tone::Info,
+            trf("GooseSplit {version} is available. This portable copy cannot update itself.", &[("version", &version)]),
+            vec![("Download", Attention::ReleasePage), ("Not now", Attention::DismissUpdate)],
+        ),
+        UpdateState::Downloading { done, total, .. } => {
+            let percent = (done.saturating_mul(100) / (*total).max(1)).min(100);
+            (Tone::Info, trf("Downloading GooseSplit {version}… {percent}%", &[("version", &version), ("percent", &percent)]), Vec::new())
+        }
+        UpdateState::Ready { .. } => (
+            Tone::Info,
+            trf("GooseSplit {version} is ready. It installs when you close the window.", &[("version", &version)]),
+            vec![("Install now", Attention::InstallUpdate)],
+        ),
+        UpdateState::Installing(_) => {
+            (Tone::Info, trf("Installing GooseSplit {version}. The app starts again in a moment.", &[("version", &version)]), Vec::new())
+        }
+        UpdateState::Failed { .. } if put_away => return None,
+        UpdateState::Failed { error, .. } => (
+            Tone::Warn,
+            trf("The update to GooseSplit {version} failed: {error}", &[("version", &version), ("error", error)]),
+            vec![("Try again", Attention::InstallUpdate), ("Not now", Attention::DismissUpdate)],
+        ),
+        UpdateState::Unknown | UpdateState::Checking | UpdateState::UpToDate(_) => return None,
+    };
+    Some(notice)
 }
 
 fn status_bar(c: &Controller, ui: &mut Ui, t: &Tokens) {

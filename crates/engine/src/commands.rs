@@ -9,7 +9,7 @@
 //! A command called without parameters uses defaults: it acts on the selection (a rule) or the
 //! active profile, and never asks.
 
-use goosesplit_core::{ProfileId, RuleId, RuleKind, TunnelChoice};
+use goosesplit_core::{ProfileId, RuleId, RuleKind, TunnelChoice, UpdateMode};
 use serde_json::{Value, json};
 
 use crate::{CommandError, Session};
@@ -30,6 +30,7 @@ pub const RULE_RENAME: &str = "rule.rename";
 pub const SETTINGS_SET_TUNNEL: &str = "settings.setTunnel";
 pub const SETTINGS_SET_AUTOSTART: &str = "settings.setAutostart";
 pub const SETTINGS_SET_START_MINIMIZED: &str = "settings.setStartMinimized";
+pub const SETTINGS_SET_UPDATES: &str = "settings.setUpdates";
 pub const CONFIG_EXPORT: &str = "config.export";
 pub const CONFIG_IMPORT: &str = "config.import";
 
@@ -99,6 +100,7 @@ const CATALOG: &[CommandSpec] = &[
     spec(SETTINGS_SET_TUNNEL, "Choose the VPN adapter", &[], None, "{adapter?} (none: find it automatically)", always, set_tunnel),
     spec(SETTINGS_SET_AUTOSTART, "Start with Windows", &[], None, "{enabled?} (none: toggle)", always, set_autostart),
     spec(SETTINGS_SET_START_MINIMIZED, "Start in the notification area", &[], None, "{enabled?} (none: toggle)", always, set_start_minimized),
+    spec(SETTINGS_SET_UPDATES, "Choose how to update", &[], None, "{mode?: install|notify|off} (none: notify)", always, set_updates),
     spec(CONFIG_EXPORT, "Export configuration", &[], None, "{} -> {text}", always, config_export),
     spec(CONFIG_IMPORT, "Import configuration", &[], None, "{text}", always, config_import),
 ];
@@ -307,6 +309,20 @@ fn set_start_minimized(session: &mut Session, params: &Value) -> Result<Value, C
     session.edit(|document| {
         document.settings.start_minimized = enabled;
         Ok(json!({ "enabled": enabled }))
+    })
+}
+
+fn set_updates(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let mode = match params.get("mode") {
+        None | Some(Value::Null) => UpdateMode::default(),
+        Some(Value::String(mode)) if mode == "install" => UpdateMode::Install,
+        Some(Value::String(mode)) if mode == "notify" => UpdateMode::Notify,
+        Some(Value::String(mode)) if mode == "off" => UpdateMode::Off,
+        Some(_) => return Err(CommandError::BadParam { command: SETTINGS_SET_UPDATES, name: "mode", expected: "install, notify or off" }),
+    };
+    session.edit(|document| {
+        document.settings.updates = mode;
+        Ok(json!({ "mode": mode }))
     })
 }
 

@@ -108,6 +108,19 @@ pub enum TunnelChoice {
     Adapter(String),
 }
 
+/// How GooseSplit keeps itself up to date.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateMode {
+    /// Look for new versions and install them without asking.
+    Install,
+    /// Look for new versions and say so; installing one is a click.
+    #[default]
+    Notify,
+    /// Do not look.
+    Off,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -116,6 +129,7 @@ pub struct Settings {
     pub autostart: bool,
     /// Start in the notification area, without showing the window.
     pub start_minimized: bool,
+    pub updates: UpdateMode,
 }
 
 /// The configuration: everything that is saved and undone.

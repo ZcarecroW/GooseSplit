@@ -222,25 +222,30 @@ impl Tone {
     }
 }
 
-/// A full-width message bar under the toolbar, with an optional action. Returns whether the
-/// action was clicked.
-pub fn banner(ui: &mut Ui, tone: Tone, text: &str, action: Option<&str>) -> bool {
+/// A full-width message bar under the toolbar, with buttons at its right end: the first is the
+/// main one and sits rightmost. Returns the index of the button clicked.
+pub fn banner(ui: &mut Ui, tone: Tone, text: &str, actions: &[&str]) -> Option<usize> {
     let tokens = Tokens::get(ui.ctx());
     let colors = tone.colors(&tokens);
-    let mut clicked = false;
+    let mut clicked = None;
     let margin = egui::Margin::symmetric(tokens.space.pad_panel as i8, tokens.space.inline as i8);
     let frame = egui::Frame::NONE.fill(colors.bg).inner_margin(margin).show(ui, |ui| {
         ui.horizontal(|ui| {
             let (icon_rect, _) = ui.allocate_exact_size(vec2(tokens.size.icon_md, tokens.size.control_md), Sense::hover());
             icons::paint(ui, tone.icon(), icon_rect.center(), tokens.size.icon_md, colors.fg);
             let message = egui::Label::new(egui::RichText::new(text).color(colors.fg)).truncate();
-            if let Some(action) = action {
+            if actions.is_empty() {
+                ui.add(message);
+            } else {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    clicked = button(ui, action, Variant::Secondary).clicked();
+                    for (index, action) in actions.iter().enumerate() {
+                        let variant = if index == 0 { Variant::Secondary } else { Variant::Ghost };
+                        if button(ui, action, variant).clicked() {
+                            clicked = Some(index);
+                        }
+                    }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(message));
                 });
-            } else {
-                ui.add(message);
             }
         });
     });

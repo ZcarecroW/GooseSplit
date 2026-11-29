@@ -14,7 +14,7 @@ fn harness() -> Harness<'static, App> {
     let app = App::headless(UiState::default());
     // The same setup the desktop binary does before the first frame: the font families the theme names.
     let mut harness = Harness::builder()
-        .with_context_setup(|ctx| goosesplit_ui_egui::theme::install_fonts(ctx, None, None))
+        .with_context_setup(|ctx| goosesplit_ui_egui::theme::install_fonts(ctx, Default::default()))
         .with_size(egui::vec2(1180.0, 720.0))
         .build_ui_state(
             |ui, app: &mut App| {
@@ -108,6 +108,43 @@ fn a_missing_driver_is_announced_with_the_way_to_fix_it() {
     harness.run();
     assert!(harness.query_by_label("Install driver").is_none());
     harness.get_by_label_contains("No VPN connection found");
+}
+
+fn release(version: &str) -> goosesplit_winsys::update::Release {
+    let version = goosesplit_winsys::update::Version::parse(version).unwrap();
+    let asset = |name: String| goosesplit_winsys::update::Asset { url: format!("https://github.com/x/{name}"), name, size: 1 };
+    goosesplit_winsys::update::Release {
+        version,
+        page: goosesplit_winsys::update::RELEASES_PAGE.to_owned(),
+        notes: String::new(),
+        installer: asset(goosesplit_winsys::update::installer_name(version)),
+        sums: asset("SHA256SUMS.txt".to_owned()),
+    }
+}
+
+#[test]
+fn a_new_version_is_offered_once_and_a_portable_copy_only_offers_the_download() {
+    use goosesplit_ui_egui::backend::UpdateState;
+    let mut harness = harness();
+    App::lock(&harness.state().controller).live.status = Status { elevated: true, driver: DriverState::Ready, ..Status::default() };
+    App::lock(&harness.state().controller).live.update = UpdateState::Available(release("99.0.0"));
+    harness.run();
+    // This copy was not installed with the MSI (the test runs from the build folder).
+    assert!(harness.query_by_label("Install").is_none());
+    harness.get_by_label_contains("cannot update itself");
+    harness.get_by_label("Download");
+
+    // Installed: it offers to install. "Not now" puts the banner away for that version only.
+    App::lock(&harness.state().controller).live.installed_folder = Some(r"C:\Program Files\GooseSplit".into());
+    harness.run();
+    harness.get_by_label("Install");
+    harness.get_by_label("Not now").click();
+    harness.run();
+    assert!(harness.query_by_label("Install").is_none());
+    harness.get_by_label_contains("No VPN connection found");
+    App::lock(&harness.state().controller).live.update = UpdateState::Available(release("99.0.1"));
+    harness.run();
+    harness.get_by_label("Install");
 }
 
 #[test]

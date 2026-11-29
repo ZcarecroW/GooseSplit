@@ -231,9 +231,10 @@ impl Tokens {
             size: Sizes {
                 control_sm: size(20.0, 24.0),
                 control_md: size(24.0, 30.0),
-                icon_sm: size(12.0, 14.0),
-                icon_md: size(16.0, 18.0),
-                icon_lg: size(20.0, 22.0),
+                // Grid sizes of the icon drawings (16 and 24): other sizes blur. See `icons.rs`.
+                icon_sm: 16.0,
+                icon_md: 16.0,
+                icon_lg: 24.0,
                 row_tall: size(40.0, 48.0),
                 bar_title: size(32.0, 38.0),
                 bar_options: size(36.0, 42.0),
@@ -282,23 +283,36 @@ pub fn semibold() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
-/// Registers the font families. Pass the bytes of an interface face (the suite uses Inter Regular
-/// and Inter SemiBold, under the OFL) to replace egui's default; `None` keeps egui's fonts, and
-/// the semibold family then draws in the regular face.
-pub fn install_fonts(ctx: &egui::Context, regular: Option<&'static [u8]>, semibold_face: Option<&'static [u8]>) {
+/// The faces [`install_fonts`] puts in front of egui's own, as font file bytes.
+#[derive(Default)]
+pub struct Faces {
+    pub regular: Option<Vec<u8>>,
+    /// Without it the semibold family draws in the regular face.
+    pub semibold: Option<Vec<u8>>,
+    pub mono: Option<Vec<u8>>,
+}
+
+/// Registers the font families. The window passes Windows' own Segoe UI and Consolas (see
+/// `goosesplit_winsys::fonts`); a missing face leaves egui's in its place.
+pub fn install_fonts(ctx: &egui::Context, faces: Faces) {
     let mut fonts = egui::FontDefinitions::default();
-    let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let family = |name: &str, bytes: Option<&'static [u8]>, family: FontFamily, fonts: &mut egui::FontDefinitions| {
+    let fallback = |fonts: &egui::FontDefinitions, family: &FontFamily| fonts.families.get(family).cloned().unwrap_or_default();
+    let (proportional, monospace) = (fallback(&fonts, &FontFamily::Proportional), fallback(&fonts, &FontFamily::Monospace));
+    let mut family = |name: &str, bytes: Option<Arc<egui::FontData>>, family: FontFamily, rest: &[String]| {
         let mut stack = Vec::new();
         if let Some(bytes) = bytes {
-            fonts.font_data.insert(name.to_owned(), Arc::new(egui::FontData::from_static(bytes)));
+            fonts.font_data.insert(name.to_owned(), bytes);
             stack.push(name.to_owned());
         }
-        stack.extend(fallback.iter().cloned());
+        stack.extend(rest.iter().cloned());
         fonts.families.insert(family, stack);
     };
-    family("ui-regular", regular, FontFamily::Proportional, &mut fonts);
-    family("ui-semibold", semibold_face.or(regular), semibold(), &mut fonts);
+    let data = |bytes: Option<Vec<u8>>| bytes.map(|bytes| Arc::new(egui::FontData::from_owned(bytes)));
+    let regular = data(faces.regular);
+    let semibold_face = data(faces.semibold).or_else(|| regular.clone());
+    family("ui-regular", regular, FontFamily::Proportional, &proportional);
+    family("ui-semibold", semibold_face, semibold(), &proportional);
+    family("ui-mono", data(faces.mono), FontFamily::Monospace, &monospace);
     ctx.set_fonts(fonts);
 }
 
@@ -326,6 +340,9 @@ pub fn apply(ctx: &egui::Context, mode: Mode, density: Density) {
     v.warn_fg_color = t.status.warn.fg;
     v.error_fg_color = t.status.bad.fg;
     v.striped = false;
+    // Every glyph on a whole pixel: sharper stems on standard displays than egui's quarter-pixel
+    // positions, which blur them across two pixels. The hinted Segoe UI keeps the spacing even.
+    v.text_options.subpixel_binning = false;
     let states = [
         (&mut v.widgets.noninteractive, t.surface.panel, t.line.divider, t.text.muted),
         (&mut v.widgets.inactive, t.surface.control, t.line.control_edge, t.text.normal),

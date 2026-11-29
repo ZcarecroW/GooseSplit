@@ -16,7 +16,7 @@ use egui_kittest::Harness;
 use goosesplit_engine::commands;
 use goosesplit_splitdrv::{Adapter, AdapterKind, DriverState, ExcludedProcess, LogLevel, LogLine, Status};
 use goosesplit_ui_egui::app::DockTab;
-use goosesplit_ui_egui::backend::{FirewallView, Loadable, TestResult};
+use goosesplit_ui_egui::backend::{FirewallView, Loadable, TestResult, UpdateState};
 use goosesplit_ui_egui::dialogs::Dialog;
 use goosesplit_ui_egui::theme::Mode;
 use goosesplit_ui_egui::{App, UiState};
@@ -24,6 +24,7 @@ use goosesplit_winsys::apps::RunningApp;
 use goosesplit_winsys::connections::{Connection, Proto};
 use goosesplit_winsys::firewall::{AppReport, Profile, ProfileState, Report, RuleHit};
 use goosesplit_winsys::resolve::Resolved;
+use goosesplit_winsys::update::{self, Asset, Release, Version};
 use serde_json::json;
 
 const FIREFOX: &str = r"C:\Program Files\Mozilla Firefox\firefox.exe";
@@ -169,15 +170,36 @@ fn filled(mode: Mode, tab: DockTab) -> App {
         live.test =
             Loadable::Ready(TestResult { normal: Ok(Ipv4Addr::new(203, 0, 113, 7).into()), excluded: Ok(Ipv4Addr::new(198, 51, 100, 24).into()) });
         live.autostart = Some(false);
+        live.update = UpdateState::UpToDate(SystemTime::now());
+        live.installed_folder = Some(PathBuf::from(r"C:\Program Files\GooseSplit"));
     }
     app
+}
+
+/// A newer release than this app, as GitHub would describe it.
+fn newer_release() -> Release {
+    let version = Version { major: 99, minor: 1, patch: 0 };
+    let asset =
+        |name: String| Asset { url: format!("https://github.com/ZcarecroW/GooseSplit/releases/download/v{version}/{name}"), name, size: 5_000_000 };
+    Release {
+        version,
+        page: update::RELEASES_PAGE.to_owned(),
+        notes: String::new(),
+        installer: asset(update::installer_name(version)),
+        sums: asset("SHA256SUMS.txt".to_owned()),
+    }
 }
 
 fn render(app: App, size: [f32; 2], path: &std::path::Path) {
     // `build_eframe` runs the app as eframe does (`logic`, then `ui`) on the whole window. The
     // `build_ui_state` harness the other tests use wraps the UI in an 8 px frame.
     let mut harness = Harness::builder()
-        .with_context_setup(|ctx| goosesplit_ui_egui::theme::install_fonts(ctx, None, None))
+        .with_context_setup(|ctx| {
+            // The faces the app uses, where this machine has them.
+            let fonts = goosesplit_winsys::fonts::ui_fonts();
+            let faces = goosesplit_ui_egui::theme::Faces { regular: fonts.regular, semibold: fonts.semibold, mono: fonts.mono };
+            goosesplit_ui_egui::theme::install_fonts(ctx, faces);
+        })
         .with_size(egui::vec2(size[0], size[1]))
         .with_pixels_per_point(1.0)
         .wgpu()
@@ -221,4 +243,15 @@ fn window_states() {
         render(app, window, &dir.join(format!("{name}.png")));
     }
     render(filled(Mode::Dark, DockTab::Details), [720.0, 480.0], &dir.join("window-minimum.png"));
+    let mut tall = filled(Mode::Dark, DockTab::Details);
+    tall.dialog = Some(Dialog::Settings);
+    render(tall, [720.0, 480.0], &dir.join("dialog-settings-minimum.png"));
+
+    // A new version on offer, and the same while it downloads.
+    let offered = filled(Mode::Light, DockTab::Details);
+    App::lock(&offered.controller).live.update = UpdateState::Available(newer_release());
+    render(offered, window, &dir.join("window-update.png"));
+    let downloading = filled(Mode::Dark, DockTab::Details);
+    App::lock(&downloading.controller).live.update = UpdateState::Downloading { release: newer_release(), done: 1_800_000, total: 5_000_000 };
+    render(downloading, window, &dir.join("window-update-downloading.png"));
 }

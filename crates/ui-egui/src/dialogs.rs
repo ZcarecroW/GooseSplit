@@ -6,13 +6,13 @@
 use std::path::PathBuf;
 
 use egui::{Align, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, vec2};
-use goosesplit_core::{RuleKind, TunnelChoice};
+use goosesplit_core::{RuleKind, TunnelChoice, UpdateMode};
 use goosesplit_engine::commands;
 use goosesplit_splitdrv::{AdapterKind, DriverState};
 use serde_json::{Value, json};
 
 use crate::app::{App, driver_summary};
-use crate::backend::Loadable;
+use crate::backend::{Loadable, UpdateState, VERSION};
 use crate::controller::Controller;
 use crate::i18n::{tr, trf};
 use crate::icons::Icon;
@@ -299,10 +299,28 @@ fn heading(ui: &mut Ui, t: &Tokens, text: &str) {
 
 fn settings(app: &mut App, c: &mut Controller, ctx: &egui::Context, t: &Tokens) -> bool {
     let settings = c.session.document().settings.clone();
+    let mut remove_driver = false;
+    // Room for the dialog's margins, title and buttons and a gap to the window's edges: below
+    // that the settings scroll, and the buttons stay in view.
+    let chrome = 4.0 * t.space.pad_dialog + 2.0 * t.font.title + t.size.control_md + 2.0 * t.space.item;
+    let max_body = (ctx.content_rect().height() - chrome).max(t.size.row_tall);
+    let outcome = frame(ctx, t, "settings", tr("Settings"), t.size.dialog_width, |ui| {
+        egui::ScrollArea::vertical().id_salt("settings-body").max_height(max_body).auto_shrink([false, true]).show(ui, |ui| {
+            settings_body(c, ui, t, &settings, &mut remove_driver);
+        });
+        footer(ui, t, &[(tr("Close"), Variant::Primary, true)], true).map(|_| true)
+    });
+    if remove_driver {
+        app.dialog = Some(Dialog::RemoveDriver);
+        return false;
+    }
+    matches!(outcome, Outcome::Open)
+}
+
+fn settings_body(c: &mut Controller, ui: &mut Ui, t: &Tokens, settings: &goosesplit_core::Settings, remove_driver: &mut bool) {
     let adapters = c.live.status.adapters.clone();
     let detected = c.live.status.tunnel.as_ref().map(|adapter| adapter.name.clone());
-    let mut remove_driver = false;
-    let outcome = frame(ctx, t, "settings", tr("Settings"), t.size.dialog_width, |ui| {
+    {
         heading(ui, t, tr("VPN adapter"));
         let auto = match &detected {
             Some(name) if settings.tunnel == TunnelChoice::Auto => trf("Find it automatically (now: {name})", &[("name", name)]),
@@ -343,6 +361,49 @@ fn settings(app: &mut App, c: &mut Controller, ctx: &egui::Context, t: &Tokens) 
             c.run(commands::SETTINGS_SET_START_MINIMIZED, Value::Null);
         }
 
+        heading(ui, t, tr("Updates"));
+        let itself = c.updates_itself();
+        let modes = [
+            (UpdateMode::Install, tr("Install new versions automatically"), "install"),
+            (UpdateMode::Notify, tr("Tell me about new versions"), "notify"),
+            (UpdateMode::Off, tr("Do not look for new versions"), "off"),
+        ];
+        for (mode, label, id) in modes {
+            // A portable copy cannot install anything; it can only say.
+            let possible = mode != UpdateMode::Install || itself;
+            if ui.add_enabled(possible, egui::RadioButton::new(settings.updates == mode, label)).clicked() {
+                c.run(commands::SETTINGS_SET_UPDATES, json!({ "mode": id }));
+            }
+        }
+        let (tone, text) = update_summary(c, settings.updates);
+        widgets::status_dot(ui, tone, &text);
+        ui.horizontal(|ui| {
+            let busy = c.live.update.busy();
+            if ui.add_enabled_ui(!busy, |ui| widgets::button_with_icon(ui, Icon::Refresh, tr("Check now"), Variant::Secondary)).inner.clicked() {
+                c.check_for_updates();
+            }
+            let offered = match &c.live.update {
+                UpdateState::Available(release) | UpdateState::Failed { release: Some(release), .. } => Some(release.version),
+                _ => None,
+            };
+            if let Some(version) = offered.filter(|_| itself) {
+                let label = trf("Install {version}", &[("version", &version)]);
+                if widgets::button_with_icon(ui, Icon::Download, &label, Variant::Secondary).clicked() {
+                    c.install_update();
+                }
+            }
+        });
+        let note = if itself {
+            tr(
+                "New versions come from the project's releases on GitHub. The installer is checked against the release's checksums, then GooseSplit closes and starts again.",
+            )
+        } else {
+            tr(
+                "This copy was not installed with the installer, so it cannot update itself. It tells you about new versions; download them from the project page.",
+            )
+        };
+        ui.add(egui::Label::new(RichText::new(note).size(t.font.caption).color(t.text.faint)).wrap());
+
         heading(ui, t, tr("Driver"));
         let (tone, text) = driver_summary(c);
         widgets::status_dot(ui, tone, &text);
@@ -355,16 +416,31 @@ fn settings(app: &mut App, c: &mut Controller, ctx: &egui::Context, t: &Tokens) 
                     c.backend.install_driver();
                 }
             } else if installed && widgets::button_with_icon(ui, Icon::Trash, tr("Remove driver…"), Variant::Secondary).clicked() {
-                remove_driver = true;
+                *remove_driver = true;
             }
         });
-        footer(ui, t, &[(tr("Close"), Variant::Primary, true)], true).map(|_| true)
-    });
-    if remove_driver {
-        app.dialog = Some(Dialog::RemoveDriver);
-        return false;
     }
-    matches!(outcome, Outcome::Open)
+}
+
+/// Where updating stands, in a few words, for the settings.
+fn update_summary(c: &Controller, mode: UpdateMode) -> (Option<Tone>, String) {
+    match &c.live.update {
+        UpdateState::Unknown if mode == UpdateMode::Off => (None, tr("Not looking for new versions").to_owned()),
+        UpdateState::Unknown => (None, tr("Looks for new versions a minute after the start").to_owned()),
+        UpdateState::Checking => (None, tr("Looking for new versions…").to_owned()),
+        UpdateState::UpToDate(when) => {
+            let when = chrono::DateTime::<chrono::Local>::from(*when).format("%H:%M").to_string();
+            (Some(Tone::Good), trf("GooseSplit {version} is the newest version (looked at {when})", &[("version", &VERSION), ("when", &when)]))
+        }
+        UpdateState::Available(release) => (Some(Tone::Info), trf("GooseSplit {version} is available", &[("version", &release.version)])),
+        UpdateState::Downloading { release, done, total } => {
+            let percent = (done.saturating_mul(100) / (*total).max(1)).min(100);
+            (Some(Tone::Info), trf("Downloading GooseSplit {version}… {percent}%", &[("version", &release.version), ("percent", &percent)]))
+        }
+        UpdateState::Ready { release, .. } => (Some(Tone::Info), trf("GooseSplit {version} is ready to install", &[("version", &release.version)])),
+        UpdateState::Installing(release) => (Some(Tone::Info), trf("Installing GooseSplit {version}…", &[("version", &release.version)])),
+        UpdateState::Failed { error, .. } => (Some(Tone::Bad), error.clone()),
+    }
 }
 
 fn remove_driver(c: &mut Controller, ctx: &egui::Context, t: &Tokens) -> bool {

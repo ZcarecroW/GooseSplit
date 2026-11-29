@@ -10,8 +10,9 @@ use std::net::IpAddr;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use goosesplit_core::{Rule, RuleId, TunnelChoice};
 use goosesplit_splitdrv::{Agent, Plan, Status, TunnelSelector};
@@ -19,7 +20,13 @@ use goosesplit_winsys::apps::{Rgba, RunningApp, StoreApp};
 use goosesplit_winsys::connections::Connection;
 use goosesplit_winsys::firewall::{Profile, Report};
 use goosesplit_winsys::resolve::Resolved;
-use goosesplit_winsys::{apps, autostart, connections, firewall, probe, resolve};
+use goosesplit_winsys::update::{Release, Version};
+use goosesplit_winsys::{apps, autostart, connections, firewall, probe, resolve, update};
+
+/// This app's version.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Download progress is reported in steps of this many bytes.
+const PROGRESS_STEP: u64 = 256 * 1024;
 
 /// Folder and Store-app rules are looked at again this often: a game update adds programs.
 const RESOLVE_AGAIN: Duration = Duration::from_secs(60);
@@ -27,8 +34,6 @@ const RESOLVE_AGAIN: Duration = Duration::from_secs(60);
 const PROBE_EXE: &str = "goosesplit-probe.exe";
 /// How long one IP echo service gets to answer the connection test.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
-/// Side of the app icons shown in lists, in pixels (drawn smaller on standard displays).
-const APP_ICON_PIXELS: u32 = 32;
 /// Most programs asked about in one firewall report.
 const FIREWALL_PROGRAMS: usize = 400;
 /// `CREATE_NO_WINDOW`: the helper is a console program and must not flash a console.
@@ -103,6 +108,59 @@ impl TestResult {
     }
 }
 
+/// Where an update of the app stands.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum UpdateState {
+    /// Not looked yet.
+    #[default]
+    Unknown,
+    Checking,
+    /// This version is the newest, as found at that time.
+    UpToDate(SystemTime),
+    Available(Release),
+    Downloading {
+        release: Release,
+        done: u64,
+        total: u64,
+    },
+    /// Downloaded and checked, waiting to be installed.
+    Ready {
+        release: Release,
+        installer: PathBuf,
+    },
+    /// The update helper runs and the app is closing.
+    Installing(Release),
+    /// The last step failed; with the release when there is one to try again.
+    Failed {
+        error: String,
+        release: Option<Release>,
+    },
+}
+
+impl UpdateState {
+    /// The release this state is about.
+    pub fn release(&self) -> Option<&Release> {
+        match self {
+            UpdateState::Available(release)
+            | UpdateState::Downloading { release, .. }
+            | UpdateState::Ready { release, .. }
+            | UpdateState::Installing(release) => Some(release),
+            UpdateState::Failed { release, .. } => release.as_ref(),
+            UpdateState::Unknown | UpdateState::Checking | UpdateState::UpToDate(_) => None,
+        }
+    }
+
+    /// Something is under way that another check or download must not disturb.
+    pub fn busy(&self) -> bool {
+        matches!(self, UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Installing(_))
+    }
+}
+
+/// Whether `version` is newer than this app.
+pub fn is_newer(version: Version) -> bool {
+    Version::parse(VERSION).is_some_and(|current| version > current)
+}
+
 /// The system as the window last saw it. Panels read this; nothing here is saved.
 #[derive(Clone, Debug, Default)]
 pub struct Live {
@@ -116,10 +174,16 @@ pub struct Live {
     pub test: Loadable<TestResult>,
     /// Whether the "start with Windows" task exists. `None`: not asked yet.
     pub autostart: Option<bool>,
-    /// App icons that arrived since the last look, for the window to turn into textures.
-    pub icons: Vec<(PathBuf, Option<Rgba>)>,
+    /// App icons that arrived since the last look, with the size in pixels they were asked
+    /// for, for the window to turn into textures.
+    pub icons: Vec<(PathBuf, u32, Option<Rgba>)>,
     /// Messages for the user: (text, is an error).
     pub notices: Vec<(String, bool)>,
+    pub update: UpdateState,
+    /// Where the MSI installed this copy. `None`: a portable copy, which cannot update itself.
+    pub installed_folder: Option<PathBuf>,
+    /// The update helper has taken over: the app must close now.
+    pub restart_for_update: bool,
 }
 
 enum Job {
@@ -128,7 +192,7 @@ enum Job {
     StoreApps,
     Firewall { exes: Vec<PathBuf>, direct: Option<(u32, String)> },
     Connections(HashSet<u32>),
-    Icon(PathBuf),
+    Icon(PathBuf, u32),
     Test,
     Autostart(Option<(bool, bool)>),
 }
@@ -139,15 +203,26 @@ enum Outcome {
     StoreApps(Vec<StoreApp>),
     Firewall(Result<FirewallView, String>),
     Connections(Vec<Connection>),
-    Icon(PathBuf, Option<Rgba>),
+    Icon(PathBuf, u32, Option<Rgba>),
     Test(TestResult),
     Autostart(Result<bool, String>),
+    UpdateChecked { result: Result<Release, String>, manual: bool },
+    UpdateProgress { done: u64, total: u64 },
+    UpdateDownloaded(Result<(Release, PathBuf), (Release, String)>),
+    UpdateStarted(Result<Release, (Release, String)>),
 }
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
 
 struct Real {
     agent: Arc<Agent>,
     jobs: Sender<Job>,
+    /// For the update threads, which answer like the worker.
+    answers: Sender<Outcome>,
     outcomes: Receiver<Outcome>,
+    wake: Wake,
+    /// Stops a download when the app closes.
+    cancel: Arc<AtomicBool>,
     /// The agent's status generation last copied into [`Live`].
     seen: Option<u64>,
 }
@@ -170,12 +245,86 @@ impl Backend {
         let agent = Arc::new(Agent::spawn(goosesplit_splitdrv::service::shipped_file(), wake.clone()));
         let (jobs, inbox) = mpsc::channel();
         let (answers, outcomes) = mpsc::channel();
-        let worker_agent = agent.clone();
-        let spawned = std::thread::Builder::new().name("goosesplit-worker".to_owned()).spawn(move || worker(&inbox, &answers, &worker_agent, &wake));
+        let (worker_agent, worker_answers, worker_wake) = (agent.clone(), answers.clone(), wake.clone());
+        let spawned = std::thread::Builder::new()
+            .name("goosesplit-worker".to_owned())
+            .spawn(move || worker(&inbox, &worker_answers, &worker_agent, &worker_wake));
         if let Err(error) = spawned {
             log::error!("the worker thread could not be started: {error}");
         }
-        Self { real: Some(Real { agent, jobs, outcomes, seen: None }) }
+        let real = Real { agent, jobs, answers, outcomes, wake: Arc::new(wake), cancel: Arc::default(), seen: None };
+        Self { real: Some(real) }
+    }
+
+    /// Where the MSI installed this copy, if it did (see [`Live::installed_folder`]).
+    pub fn installed_folder(&self) -> Option<PathBuf> {
+        self.real.as_ref().and_then(|_| update::installed_folder())
+    }
+
+    /// Runs `job` on a thread of its own; it answers through the function it is given.
+    fn spawn(&self, name: &str, job: impl FnOnce(&dyn Fn(Outcome)) + Send + 'static) -> bool {
+        let Some(real) = &self.real else { return false };
+        let (answers, wake) = (real.answers.clone(), real.wake.clone());
+        let spawned = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
+            job(&|outcome| {
+                if answers.send(outcome).is_ok() {
+                    wake();
+                }
+            });
+        });
+        spawned.map_err(|error| log::warn!("{name} could not be started: {error}")).is_ok()
+    }
+
+    /// Asks GitHub for the newest release. A `manual` check reports its result as a notice.
+    pub fn check_update(&self, live: &mut Live, manual: bool) {
+        if live.update.busy() {
+            return;
+        }
+        let started = self.spawn("goosesplit-update-check", move |answer| answer(Outcome::UpdateChecked { result: update::check(VERSION), manual }));
+        // A known update stays on show while it is looked for again.
+        if started && !matches!(live.update, UpdateState::Available(_) | UpdateState::Ready { .. }) {
+            live.update = UpdateState::Checking;
+        }
+    }
+
+    /// Downloads and checks the release's installer. Only for a copy installed with the MSI.
+    pub fn download_update(&self, live: &mut Live, release: Release) {
+        let (Some(real), Some(folder)) = (&self.real, live.installed_folder.clone()) else { return };
+        let cancel = real.cancel.clone();
+        let wanted = release.clone();
+        let started = self.spawn("goosesplit-update-download", move |answer| {
+            let mut reported = 0;
+            let result = update::download(&wanted, &folder, VERSION, &cancel, &mut |done, total| {
+                if done - reported >= PROGRESS_STEP {
+                    reported = done;
+                    answer(Outcome::UpdateProgress { done, total });
+                }
+            });
+            answer(Outcome::UpdateDownloaded(match result {
+                Ok(installer) => Ok((wanted, installer)),
+                Err(error) => Err((wanted, error)),
+            }));
+        });
+        if started {
+            let total = release.installer.size;
+            live.update = UpdateState::Downloading { release, done: 0, total };
+        }
+    }
+
+    /// Hands the downloaded installer to the update helper. When that worked,
+    /// [`Live::restart_for_update`] is set and the app must close.
+    pub fn install_update(&self, live: &mut Live, release: Release, installer: PathBuf, minimized: bool) {
+        let Some(folder) = live.installed_folder.clone() else { return };
+        let wanted = release.clone();
+        let started = self.spawn("goosesplit-update-install", move |answer| {
+            answer(Outcome::UpdateStarted(match update::start(&installer, &folder, minimized) {
+                Ok(()) => Ok(wanted),
+                Err(error) => Err((wanted, error)),
+            }));
+        });
+        if started {
+            live.update = UpdateState::Installing(release);
+        }
     }
 
     fn send(&self, job: Job) -> bool {
@@ -223,8 +372,9 @@ impl Backend {
         self.send(Job::Connections(live.status.excluded.iter().map(|process| process.pid).collect()));
     }
 
-    pub fn load_icon(&self, exe: &Path) {
-        self.send(Job::Icon(exe.to_owned()));
+    /// Asks Windows for the icon of `exe`, drawn `pixels` wide.
+    pub fn load_icon(&self, exe: &Path, pixels: u32) {
+        self.send(Job::Icon(exe.to_owned(), pixels));
     }
 
     pub fn run_test(&self, live: &mut Live) {
@@ -264,6 +414,7 @@ impl Backend {
     /// Stops the driver agent and waits until the driver is reset. Call before the process exits.
     pub fn shutdown(&mut self) {
         if let Some(real) = self.real.take() {
+            real.cancel.store(true, Ordering::Relaxed);
             real.agent.shutdown();
         }
     }
@@ -287,10 +438,57 @@ impl Backend {
                     live.notices.push((format!("Windows Firewall could not be read: {error}"), true));
                 }
                 Outcome::Connections(connections) => live.connections = connections,
-                Outcome::Icon(exe, icon) => live.icons.push((exe, icon)),
+                Outcome::Icon(exe, pixels, icon) => live.icons.push((exe, pixels, icon)),
                 Outcome::Test(result) => live.test = Loadable::Ready(result),
                 Outcome::Autostart(Ok(enabled)) => live.autostart = Some(enabled),
                 Outcome::Autostart(Err(error)) => live.notices.push((format!("Starting with Windows could not be changed: {error}"), true)),
+                Outcome::UpdateChecked { result, manual } => on_update_checked(live, result, manual),
+                Outcome::UpdateProgress { done, total } => {
+                    if let UpdateState::Downloading { done: so_far, total: expected, .. } = &mut live.update {
+                        (*so_far, *expected) = (done, total);
+                    }
+                }
+                Outcome::UpdateDownloaded(Ok((release, installer))) => live.update = UpdateState::Ready { release, installer },
+                Outcome::UpdateDownloaded(Err((release, error))) | Outcome::UpdateStarted(Err((release, error))) => {
+                    log::warn!("update to {} failed: {error}", release.version);
+                    live.notices.push((format!("The update to GooseSplit {} failed: {error}", release.version), true));
+                    live.update = UpdateState::Failed { error, release: Some(release) };
+                }
+                Outcome::UpdateStarted(Ok(release)) => {
+                    log::info!("goosesplit: the update helper installs {}; closing", release.version);
+                    live.update = UpdateState::Installing(release);
+                    live.restart_for_update = true;
+                }
+            }
+        }
+    }
+}
+
+fn on_update_checked(live: &mut Live, result: Result<Release, String>, manual: bool) {
+    match result {
+        Ok(release) if is_newer(release.version) => {
+            if manual {
+                live.notices.push((format!("GooseSplit {} is available.", release.version), false));
+            }
+            // A download or an installer of the same version stays where it is.
+            let same = live.update.release().is_some_and(|known| known.version == release.version);
+            if !same || matches!(live.update, UpdateState::Failed { .. }) {
+                live.update = UpdateState::Available(release);
+            }
+        }
+        Ok(_) => {
+            if manual {
+                live.notices.push((format!("GooseSplit {VERSION} is the newest version."), false));
+            }
+            live.update = UpdateState::UpToDate(SystemTime::now());
+        }
+        Err(error) => {
+            log::warn!("the update check failed: {error}");
+            if manual {
+                live.notices.push((format!("Could not look for updates: {error}"), true));
+            }
+            if matches!(live.update, UpdateState::Checking) {
+                live.update = UpdateState::Failed { error, release: None };
             }
         }
     }
@@ -331,9 +529,9 @@ fn worker(inbox: &Receiver<Job>, answers: &Sender<Outcome>, agent: &Agent, wake:
                 direct_adapter: direct.map(|(_, name)| name),
             })),
             Job::Connections(pids) => Outcome::Connections(connections::connections(&pids)),
-            Job::Icon(exe) => {
-                let icon = apps::exe_icon(&exe, APP_ICON_PIXELS);
-                Outcome::Icon(exe, icon)
+            Job::Icon(exe, pixels) => {
+                let icon = apps::exe_icon(&exe, pixels);
+                Outcome::Icon(exe, pixels, icon)
             }
             Job::Test => Outcome::Test(test()),
             Job::Autostart(None) => Outcome::Autostart(Ok(autostart::is_enabled())),

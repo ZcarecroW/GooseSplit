@@ -539,12 +539,7 @@ impl Worker {
 
         // Which addresses. Without a tunnel, or without a way around it, there is nothing to redirect.
         let addresses = match (tunnel, internet) {
-            (Some(tunnel), Some(internet)) => Addresses {
-                tunnel_v4: tunnel.ipv4,
-                tunnel_v6: tunnel.ipv6,
-                internet_v4: internet.ipv4.filter(|_| internet.gateway_v4),
-                internet_v6: internet.ipv6.filter(|_| internet.gateway_v6),
-            },
+            (Some(tunnel), Some(internet)) => net::driver_addresses(tunnel, internet),
             _ => Addresses::default(),
         };
         if self.applied_addresses != Some(addresses) {

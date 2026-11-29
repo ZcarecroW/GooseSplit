@@ -6,13 +6,14 @@
 
 use std::cell::RefCell;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use goosesplit_ui_egui::{APP_ID, APP_NAME, App, Backend, Controller, FILE_EXTENSION, Services, icons, window};
+use goosesplit_winsys::update;
 use goosesplit_winsys::window::{SingleInstance, Window, error_box};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -40,8 +41,11 @@ const MENU_QUIT: &str = "quit";
 
 fn main() -> ExitCode {
     let mut minimized = false;
-    for arg in std::env::args().skip(1) {
-        match arg.as_str() {
+    let mut apply: Option<PathBuf> = None;
+    let mut after_update: Option<u32> = None;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_string_lossy().as_ref() {
             "--minimized" => minimized = true,
             // Asks the running app to close in an orderly way (it resets the driver first) and
             // waits until it is gone. For installers and scripts.
@@ -55,11 +59,17 @@ fn main() -> ExitCode {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
             }
+            // Only for the app itself: run as the update helper, and start after an update.
+            "--apply-update" if apply.is_none() => apply = args.next().map(PathBuf::from),
+            "--after-update" => after_update = args.next().and_then(|code| code.to_str()?.parse().ok()),
             other => {
                 eprintln!("error: unknown option {other}\n{USAGE}");
                 return ExitCode::from(2);
             }
         }
+    }
+    if let Some(installer) = apply {
+        return apply_update(&installer, minimized);
     }
 
     // One instance: the driver takes orders from one program at a time. A second start brings
@@ -72,6 +82,21 @@ fn main() -> ExitCode {
     };
 
     init_logging();
+    // Installers and the helper of an earlier update are not needed any more.
+    let installed = update::installed_folder();
+    if let Some(folder) = &installed {
+        update::clean_up(folder);
+    }
+    let after_update = after_update.map(|code| {
+        if update::installer_succeeded(code) {
+            log::info!("goosesplit: updated to {}", env!("CARGO_PKG_VERSION"));
+            (format!("GooseSplit was updated to {}.", env!("CARGO_PKG_VERSION")), false)
+        } else {
+            log::error!("goosesplit: the update failed with Windows Installer code {code}");
+            let log = installed.as_deref().map(update::installer_log).map(|path| format!(" The details are in {}.", path.display()));
+            (format!("The update could not be installed (Windows Installer code {code}).{}", log.unwrap_or_default()), true)
+        }
+    });
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         log::error!("internal error: {info}");
@@ -118,8 +143,9 @@ fn main() -> ExitCode {
         APP_ID,
         options,
         Box::new(move |cc| {
-            // To ship Inter: `Some(include_bytes!("../../../assets/fonts/Inter-Regular.ttf"))` and SemiBold.
-            goosesplit_ui_egui::theme::install_fonts(&cc.egui_ctx, None, None);
+            let fonts = goosesplit_winsys::fonts::ui_fonts();
+            let faces = goosesplit_ui_egui::theme::Faces { regular: fonts.regular, semibold: fonts.semibold, mono: fonts.mono };
+            goosesplit_ui_egui::theme::install_fonts(&cc.egui_ctx, faces);
             if let Some(handle) = native_window(cc) {
                 creator_hwnd.store(handle, Ordering::Relaxed);
             }
@@ -129,11 +155,23 @@ fn main() -> ExitCode {
             let wake = cc.egui_ctx.clone();
             let backend = Backend::start(move || wake.request_repaint());
             let config = goosesplit_engine::config_file(std::env::var_os("APPDATA").map(PathBuf::from));
-            let shared = Arc::new(Mutex::new(Controller::open(config, backend)));
+            let mut opened = Controller::open(config, backend);
+            if let Some((notice, failed)) = after_update {
+                opened.live.notices.push((notice, failed));
+                // Installing the same version again would fail the same way: from now on only on request.
+                opened.auto_update_paused = failed;
+            }
+            let shared = Arc::new(Mutex::new(opened));
             *controller_slot.borrow_mut() = Some(shared.clone());
             if let Some(window) = window_of(&creator_hwnd) {
-                let ending = shared.clone();
-                window.on_end_request(move || end_now(&ending));
+                let (ending, ending_tray) = (shared.clone(), tray_slot.clone());
+                window.on_end_request(move || {
+                    // The icon would linger in the notification area after the process is gone.
+                    if let Ok(mut tray) = ending_tray.try_borrow_mut() {
+                        drop(tray.take());
+                    }
+                    end_now(&ending)
+                });
             }
             tick_while_hidden(shared.clone(), creator_hwnd.clone());
             let made = Tray::new(&shared, &creator_hwnd, &creator_quit, &cc.egui_ctx);
@@ -182,10 +220,58 @@ fn quit_running() -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Windows is ending the session, or an installer wants the app closed: release the driver and
-/// leave at once. There is no time for the window's own way out, and a hidden window has none.
+/// The update helper: a copy of this program in the installation's `updates` folder. Waits for
+/// the app to close, runs the installer without any window, and starts the app again: the new
+/// version, or the old one if the installer failed. Either way the app says how it went.
+fn apply_update(installer: &Path, minimized: bool) -> ExitCode {
+    /// How long the app gets to close.
+    const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+    init_logging();
+    if !update::is_staged_installer(installer) {
+        log::error!("goosesplit: not installing {}: it is not an update this helper was given", installer.display());
+        return ExitCode::from(2);
+    }
+    let Some(folder) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.to_owned())) else {
+        return ExitCode::FAILURE;
+    };
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(claim) = SingleInstance::claim(INSTANCE) {
+            // Let go at once: the installer may start the app, and the new version needs the claim.
+            drop(claim);
+            break;
+        }
+        if started.elapsed() > CLOSE_WAIT {
+            log::error!("goosesplit: the app did not close; the update was not installed");
+            return ExitCode::FAILURE;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    log::info!("goosesplit: installing {}", installer.display());
+    let code = update::run_installer(installer, &update::installer_log(&folder)).unwrap_or_else(|error| {
+        log::error!("goosesplit: {error}");
+        u32::MAX
+    });
+    log::info!("goosesplit: Windows Installer finished with code {code}");
+    let mut app = std::process::Command::new(folder.join("goosesplit.exe"));
+    app.arg("--after-update").arg(code.to_string());
+    if minimized {
+        app.arg("--minimized");
+    }
+    match app.spawn() {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(error) => {
+            log::error!("goosesplit: the app could not be started again: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Windows is ending the session, an installer wants the app closed, or the update helper waits
+/// for it: release the driver and leave at once. There is no time for the window's own way out,
+/// and a hidden window has none.
 fn end_now(controller: &Arc<Mutex<Controller>>) -> ! {
-    log::info!("goosesplit: asked to end by Windows; releasing the driver");
+    log::info!("goosesplit: asked to end while hidden or by Windows; releasing the driver");
     // Busy only while a file dialog is open on this same thread; then the driver stays as it is
     // and the next start resets it.
     if let Ok(mut controller) = controller.try_lock() {
@@ -202,10 +288,19 @@ fn tick_while_hidden(controller: Arc<Mutex<Controller>>, hwnd: Arc<AtomicIsize>)
     let spawned = std::thread::Builder::new().name("goosesplit-hidden-tick".to_owned()).spawn(move || {
         loop {
             std::thread::sleep(HIDDEN_TICK);
-            if window_of(&hwnd).is_some_and(|window| !window.is_visible())
-                && let Ok(mut controller) = controller.try_lock()
-            {
-                controller.tick();
+            let Some(window) = window_of(&hwnd).filter(|window| !window.is_visible()) else { continue };
+            let restart = match controller.try_lock() {
+                Ok(mut controller) => {
+                    controller.window_visible = false;
+                    controller.tick();
+                    controller.restart_requested()
+                }
+                Err(_) => false,
+            };
+            // The update helper waits for the app to close. A hidden window draws no frame to
+            // close in, so it is asked the way Windows asks it (see `end_now`).
+            if restart {
+                window.close();
             }
         }
     });

@@ -8,8 +8,8 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError
 use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, IsWindowVisible, MB_ICONERROR, MB_OK, MessageBoxW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-    WM_CLOSE, WM_ENDSESSION,
+    FindWindowW, IsIconic, IsWindowVisible, MB_ICONERROR, MB_OK, MessageBoxW, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+    ShowWindow, WM_CLOSE, WM_ENDSESSION,
 };
 use windows::core::PCWSTR;
 
@@ -38,6 +38,13 @@ impl Window {
     pub fn hide(self) {
         // SAFETY: the call takes a window handle by value and tolerates a stale one.
         let _ = unsafe { ShowWindow(self.hwnd(), SW_HIDE) };
+    }
+
+    /// Asks the window to close, from any thread. A hidden window with [`Window::on_end_request`]
+    /// takes that as the request to end the app.
+    pub fn close(self) {
+        // SAFETY: posting a message takes a window handle by value and tolerates a stale one.
+        let _ = unsafe { PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
 
     pub fn is_visible(self) -> bool {

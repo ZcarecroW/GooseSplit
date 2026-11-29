@@ -6,11 +6,12 @@
 use std::collections::HashSet;
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use goosesplit_winsys::connections::Proto;
 use goosesplit_winsys::firewall::Profile;
-use goosesplit_winsys::{apps, autostart, connections, firewall, probe};
+use goosesplit_winsys::{apps, autostart, connections, firewall, probe, update};
 
 const LIVE: &str = "talks to the live system";
 
@@ -224,4 +225,20 @@ fn public_ip_probe() {
     let unbound = probe::public_ip(Some("192.0.2.1".parse().expect("literal")), Duration::from_secs(5));
     println!("bound to 192.0.2.1: {unbound:?}");
     assert!(unbound.is_err());
+}
+
+#[test]
+#[ignore = "talks to GitHub"]
+fn the_newest_release_is_found_and_its_installer_matches_its_checksum() {
+    let started = Instant::now();
+    let release = update::check("0.0.0").expect("the newest release");
+    println!("newest release: {} at {} in {:?}", release.version, release.page, started.elapsed());
+    assert_eq!(release.installer.name, update::installer_name(release.version));
+    // Through GitHub's redirect to its file host, into a folder of its own, checked and kept.
+    let folder = std::env::temp_dir().join(format!("goosesplit-update-test-{}", std::process::id()));
+    let mut seen = 0;
+    let installer = update::download(&release, &folder, "0.0.0", &AtomicBool::new(false), &mut |done, _| seen = done).expect("the installer");
+    println!("downloaded {seen} bytes to {} in {:?}", installer.display(), started.elapsed());
+    assert_eq!(std::fs::metadata(&installer).map(|metadata| metadata.len()).ok(), Some(release.installer.size));
+    std::fs::remove_dir_all(&folder).expect("clean up");
 }

@@ -14,7 +14,7 @@ xtask/  ci | layers
 - `core`: the configuration (profiles, rules, settings) and its file format. No I/O.
 - `engine`: the session, undo and the command catalog. No I/O, no Windows.
 - `splitdrv`: the agent for the driver: install, IOCTLs, adapters, the agent thread. Windows APIs, `unsafe`.
-- `winsys`: read-only views of Windows: running apps, Store apps, icons, firewall rules, connections, autostart. Windows APIs, `unsafe`.
+- `winsys`: views of Windows (running apps, Store apps, icons, fonts, firewall rules, connections), autostart, and the update (WinHTTP, download, the hand-over to Windows Installer). Windows APIs, `unsafe`.
 - `ui-egui`: the window. `controller.rs` is the app without a window; `backend.rs` keeps slow work off the frame.
 
 A crate depends only on strictly lower layers, and nothing below `ui-egui` uses egui, eframe, winit or rfd. Register a new crate in `xtask/src/main.rs` (`LAYERS`). `docs/architecture.md` has the details.
@@ -27,7 +27,7 @@ A crate depends only on strictly lower layers, and nothing below `ui-egui` uses 
 4. **The driver is left the way it was found**, on every way out (quit, `--quit`, sign-out, an installer's request to close). Reset it before letting go of it; never unload it without a successful reset (that can crash Windows); set "ignore default routes" back where the agent cleared it. See `crates/splitdrv/src/agent.rs`.
 5. **`unsafe` only in `splitdrv` and `winsys`,** each block with a `// SAFETY:` comment. Everything else forbids it. Non-test code does not panic. Files, command parameters and driver events are untrusted: check sizes and ranges before trusting them.
 6. **One gesture, one undo step.** A typing run is `begin_gesture` … `commit_gesture`; Escape is `cancel_gesture`.
-7. **Colours and sizes come from `theme::Tokens`.** No colour literal and no bare size outside `theme.rs`. A dimension of one widget's own drawing is a named, doc-commented `const` in its file.
+7. **Colours and sizes come from `theme::Tokens`.** No colour literal and no bare size outside `theme.rs`. A dimension of one widget's own drawing is a named, doc-commented `const` in its file. Icons are drawn at 16 or 24 points (their grid sizes) through `icons::paint`; any other size blurs them. A new icon comes in both grids (`assets/icons/` and `assets/icons/16/`).
 8. **Text goes through `tr("English text")`.** The English text is the key.
 9. **Every control has a role and a name** in the accessibility tree, works by keyboard, and shows focus. The UI tests keep kittest's accessibility check on.
 10. **Do not present partial or placeholder behaviour as success.** Say what is missing, in the UI and in CLI results.

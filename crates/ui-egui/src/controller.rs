@@ -5,17 +5,28 @@
 //! while the window is hidden and no frame is drawn. Nothing in this file knows about egui.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use goosesplit_core::UpdateMode;
 use goosesplit_engine::{Session, commands};
+use goosesplit_winsys::update::Version;
 use serde_json::Value;
 
-use crate::backend::{Backend, Live};
+use crate::backend::{Backend, Live, UpdateState};
+
+/// The first automatic update check comes this long after the start, when the network has settled.
+const FIRST_UPDATE_CHECK: Duration = Duration::from_secs(60);
+/// Then one every this long.
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
 
 /// The one object that holds the app's state.
 pub struct Controller {
     pub session: Session,
     pub backend: Backend,
     pub live: Live,
+    /// Whether the window is shown. The window says so in every frame; the upkeep thread of the
+    /// desktop binary while it is hidden.
+    pub window_visible: bool,
     /// Where the configuration is saved. `None`: nowhere (tests, offscreen rendering).
     config: Option<PathBuf>,
     /// The revision the backend and the file last saw.
@@ -26,6 +37,15 @@ pub struct Controller {
     written: Option<std::time::SystemTime>,
     /// When the file was last checked for a change made elsewhere.
     checked: Option<std::time::Instant>,
+    /// When the next automatic update check is due.
+    next_update_check: Instant,
+    /// The user asked to install the available update.
+    install_wanted: bool,
+    /// The version whose banner the user put away ("Not now"), until the next start.
+    pub dismissed_update: Option<Version>,
+    /// An update failed to install just before this start: "install automatically" waits for
+    /// the user until the next start, so a broken installer is not tried again and again.
+    pub auto_update_paused: bool,
 }
 
 impl Controller {
@@ -35,11 +55,16 @@ impl Controller {
             session: Session::default(),
             backend: Backend::headless(),
             live: Live::default(),
+            window_visible: true,
             config: None,
             synced: None,
             autostart: None,
             written: None,
             checked: None,
+            next_update_check: Instant::now() + FIRST_UPDATE_CHECK,
+            install_wanted: false,
+            dismissed_update: None,
+            auto_update_paused: false,
         }
     }
 
@@ -59,7 +84,8 @@ impl Controller {
         };
         let autostart = Some((session.document().settings.autostart, session.document().settings.start_minimized));
         let written = modified(&config);
-        let mut controller = Self { session, backend, live, config: Some(config), synced: None, autostart, written, checked: None };
+        live.installed_folder = backend.installed_folder();
+        let mut controller = Self { session, backend, live, config: Some(config), autostart, written, ..Self::headless() };
         controller.backend.query_autostart();
         controller.sync();
         controller
@@ -158,6 +184,58 @@ impl Controller {
         self.reload_if_changed();
         self.sync();
         self.backend.poll(&mut self.live);
+        self.upkeep_updates();
+    }
+
+    /// Looks for a new version now and says what it found, whatever the update setting is.
+    pub fn check_for_updates(&mut self) {
+        self.backend.check_update(&mut self.live, true);
+    }
+
+    /// Whether this copy can install updates itself (it was installed with the MSI).
+    pub fn updates_itself(&self) -> bool {
+        self.live.installed_folder.is_some()
+    }
+
+    /// Downloads (if needed) and installs the update on offer. The app closes and the new version
+    /// starts.
+    pub fn install_update(&mut self) {
+        if let UpdateState::Failed { release: Some(release), .. } = &self.live.update {
+            self.live.update = UpdateState::Available(release.clone());
+        }
+        self.install_wanted = true;
+        self.upkeep_updates();
+    }
+
+    /// The update helper has taken over and the app must close.
+    pub fn restart_requested(&self) -> bool {
+        self.live.restart_for_update
+    }
+
+    /// Checks on schedule, and moves an update on as far as the setting allows: "install"
+    /// downloads at once and installs while the window is hidden; otherwise only what the user
+    /// asked for happens.
+    fn upkeep_updates(&mut self) {
+        let mode = self.session.document().settings.updates;
+        if mode != UpdateMode::Off && Instant::now() >= self.next_update_check {
+            self.next_update_check = Instant::now() + UPDATE_CHECK_EVERY;
+            self.backend.check_update(&mut self.live, false);
+        }
+        let automatic = mode == UpdateMode::Install && self.updates_itself() && !self.auto_update_paused;
+        match &self.live.update {
+            UpdateState::Available(release) if self.updates_itself() && (automatic || self.install_wanted) => {
+                let release = release.clone();
+                self.backend.download_update(&mut self.live, release);
+            }
+            UpdateState::Ready { release, installer } if self.install_wanted || (automatic && !self.window_visible) => {
+                let (release, installer) = (release.clone(), installer.clone());
+                self.install_wanted = false;
+                // Back the way it was: hidden in the notification area, or with its window.
+                let minimized = !self.window_visible;
+                self.backend.install_update(&mut self.live, release, installer, minimized);
+            }
+            _ => {}
+        }
     }
 
     /// Lets go of the driver. Call before the process exits.

@@ -8,8 +8,9 @@
   kernel driver must not be registered from a folder a normal user can write to.
 
   The installer does not install the driver: the app offers that on first start, after checking
-  the file. Uninstalling closes the app in an orderly way and removes the driver and the
-  autostart task; an upgrade only closes the app and keeps both.
+  the file. Uninstalling closes the app in an orderly way and removes the driver, the autostart
+  task and the app's updates folder; an upgrade only closes the app and keeps all three. The app
+  runs this installer itself to update (silently, through its update helper).
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="GooseSplit" Manufacturer="GooseSplit contributors" Version="$(var.Version)"
@@ -70,10 +71,15 @@
     <CustomAction Id="CloseApp" Directory="INSTALLFOLDER" ExeCommand="&quot;[INSTALLFOLDER]goosesplit.exe&quot; --quit" Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="RemoveDriver" Directory="INSTALLFOLDER" ExeCommand="&quot;[INSTALLFOLDER]goosesplit-cli.exe&quot; driver remove" Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="RemoveAutostart" Directory="INSTALLFOLDER" ExeCommand="&quot;[System64Folder]schtasks.exe&quot; /Delete /TN GooseSplit /F" Execute="deferred" Impersonate="no" Return="ignore" />
+    <!-- The app's own updates folder (downloaded installers, the update helper, the installer log)
+         is not part of the package. On an upgrade it holds the very installer that runs, so it is
+         only removed when GooseSplit is uninstalled. -->
+    <CustomAction Id="RemoveUpdates" Directory="INSTALLFOLDER" ExeCommand="&quot;[System64Folder]cmd.exe&quot; /d /c rmdir /s /q &quot;[INSTALLFOLDER]updates&quot;" Execute="deferred" Impersonate="no" Return="ignore" />
     <InstallExecuteSequence>
       <Custom Action="CloseApp" After="InstallInitialize" Condition="Installed" />
       <Custom Action="RemoveDriver" After="CloseApp" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="RemoveAutostart" After="RemoveDriver" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveUpdates" After="RemoveAutostart" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
   </Package>
 </Wix>

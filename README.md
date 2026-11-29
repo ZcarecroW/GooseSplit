@@ -15,6 +15,7 @@ Split tunneling for Windows: pick the apps whose traffic should go **around** yo
 - **Test connection** asks a public service for your address twice: from the app (inside the VPN) and from a helper program that is always excluded. Two different addresses prove the split works end to end.
 - **Firewall check**: tells you which excluded programs Windows Firewall would block on your normal connection, and exactly which rule to create (see below).
 - Runs in the **notification area**; can start with Windows without a UAC prompt.
+- **Updates itself** from this project's releases, automatically or when you say so (see below).
 - Everything is also available without the window: `goosesplit-cli`.
 
 ## How it works
@@ -24,6 +25,8 @@ GooseSplit does not touch packets. It uses Mullvad's open-source [split tunnel d
 GooseSplit is the agent around the driver: it installs it, tells it which programs and which adapter addresses, and follows network changes.
 
 One more thing is needed for GooseVPN's default protocol (IKEv2 through Windows' own VPN client): while such a connection is up, Windows ignores the default routes of every other adapter, so a socket bound to the physical adapter finds no way out. While apps are excluded, GooseSplit clears that flag on the physical adapter and sets it again when it stops.
+
+Java and .NET programs (JDownloader, Minecraft launchers and many others) open one IPv6 socket for IPv4 and IPv6 alike. The driver moves such a "dual-stack" socket on its IPv6 layer, so GooseSplit always gives it IPv6 addresses: the adapters' own, or their IPv4 addresses in IPv6 form where they have none. Excluded programs therefore go around the VPN over IPv4.
 
 ## Requirements
 
@@ -57,9 +60,21 @@ An excluded app leaves through your normal network adapter. Windows Firewall the
 
 The **Firewall** tab reads your firewall rules and lists the excluded programs that would be blocked, with their full paths to copy. For each one, create a rule in Windows Firewall Control: Rules Panel → new rule → Program = the path, Direction = Outbound, Action = Allow, Location = the profile shown (or All).
 
-For **Test connection** itself, two of GooseSplit's own programs need to reach the internet on port 80 (`icanhazip.com`, `checkip.amazonaws.com` or `api.ipify.org`): `goosesplit.exe` through the VPN and `goosesplit-probe.exe` through the direct connection.
+For **Test connection** itself, two of GooseSplit's own programs need to reach the internet on port 80 (`icanhazip.com`, `checkip.amazonaws.com` or `api.ipify.org`): `goosesplit.exe` through the VPN and `goosesplit-probe.exe` through the direct connection. For **updates**, `goosesplit.exe` needs HTTPS (port 443) to `api.github.com`, `github.com` and GitHub's file host `release-assets.githubusercontent.com`.
 
 GooseSplit never creates, changes or deletes firewall rules. The driver's own filters live in the Windows Filtering Platform, are not Windows Firewall rules, and only *permit softly*: any firewall's block still wins.
+
+### Updates
+
+Settings → **Updates** offers three ways:
+
+- **Install new versions automatically**: GooseSplit downloads a new version as soon as it sees one and installs it while the window is hidden. The app closes, Windows Installer replaces it, and it starts again the way it was (hidden or with its window). Split tunneling pauses for those few seconds.
+- **Tell me about new versions** (the default): a bar at the top of the window offers *Install*, *What's new* and *Not now*.
+- **Do not look for new versions.** Help → **Check for updates** still asks when you want.
+
+GooseSplit asks GitHub a minute after it starts and then every 12 hours. Only a copy installed with the MSI updates itself; the portable copy tells you about a new version, and you download it.
+
+What an update is trusted on: the installer comes over HTTPS from this repository's releases, must match the SHA-256 in the release's `SHA256SUMS.txt`, and is kept in `Program Files\GooseSplit\updates`, where only administrators can write, until Windows Installer runs it. The files are not code-signed. An update is exactly as trustworthy as a manual download from the releases page.
 
 ### Command line
 
@@ -78,11 +93,11 @@ The desktop app picks up configuration changes made by the CLI within a few seco
 ## What you should know
 
 - **Any program that binds to the physical adapter on purpose can leave the VPN** while apps are excluded on a Windows VPN client connection, not only the apps on your list. This follows from clearing the "ignore default routes" flag described above. Ordinary programs do not do this.
-- **DNS lookups of excluded apps still go through the VPN's DNS server.** Windows resolves names in a shared service, not in the app. An app with its own DNS-over-HTTPS (most browsers) resolves directly.
-- **IPv6**: GooseVPN does not tunnel IPv6 at all, with or without GooseSplit.
+- **DNS lookups of excluded apps still go through the VPN's DNS server.** Windows resolves names in a shared service, not in the app. An app with its own DNS-over-HTTPS (most browsers) resolves directly. An app that asks a DNS server itself on port 53 gets no answer: GooseVPN blocks port 53 outside the VPN.
+- **IPv6**: GooseVPN does not tunnel IPv6 at all, with or without GooseSplit. Excluded apps go around the VPN over IPv4 only.
 - **Excluded apps cannot reach `localhost` over UDP unless they bind explicitly, and multicast reception can break.** These are [limits of the driver](https://github.com/mullvad/win-split-tunnel#limitations).
 - **If GooseSplit is killed** instead of closed, the driver keeps excluding with the last known addresses until the next start or a reboot. The next orderly exit restores everything. Signing out, shutting down and installers that ask the app to close are orderly exits: the app releases the driver first.
-- **Tested** with GooseVPN 5.0.0.9 over IKEv2 on Windows 11 (x64), including installing, upgrading over the running app and uninstalling with the MSI. GooseVPN's OpenVPN mode and other VPNs are detected but have not been tested; whether GooseVPN's kill switch ever blocks excluded apps has not been tested under every setting.
+- **Tested** with GooseVPN 5.0.0.9 over IKEv2 on Windows 11 (x64), with programs using IPv4 sockets (curl) and dual-stack sockets (Java: JDownloader's runtime, TCP and UDP), including installing, upgrading over the running app and uninstalling with the MSI. GooseVPN's OpenVPN mode and other VPNs are detected but have not been tested; whether GooseVPN's kill switch ever blocks excluded apps has not been tested under every setting.
 
 ## Build
 
@@ -102,6 +117,7 @@ GooseSplit is free software under the **GNU General Public License, version 3 or
 
 - The split tunnel driver is © Mullvad VPN AB, licensed GPL-3.0-or-later or MPL-2.0, and shipped unmodified. `crates/splitdrv/src/driver.rs` follows the structure of Mullvad's own agent in `talpid-core` (GPL-3.0-or-later).
 - The interface icons are from [Nucleo](https://nucleoapp.com) and are **not** covered by the GPL: they are used under the Nucleo licence and may not be extracted and redistributed as icons.
+- The window draws its text in Windows' own Segoe UI and Consolas, read from the system at run time; they are not part of GooseSplit.
 - The window follows the look and architecture of the ArtCraft suite's apps (egui, a layered workspace, every action a command); none of their code or brand is used.
 
 Details: [`ATTRIBUTION.md`](ATTRIBUTION.md).

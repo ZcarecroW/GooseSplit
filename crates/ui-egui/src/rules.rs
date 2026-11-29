@@ -51,15 +51,16 @@ fn icon_source(c: &Controller, rule: &Rule) -> Option<PathBuf> {
 /// Paints a program's own icon, or `fallback` until it is there. Asks the backend for it once.
 pub fn paint_app_icon(ui: &Ui, c: &Controller, exe: Option<&Path>, fallback: Icon, rect: Rect, t: &Tokens) {
     if let Some(exe) = exe {
-        match icons::app_icon(ui.ctx(), exe) {
+        let (square, pixels) = icons::pixel_square(ui.ctx(), rect.center(), rect.width());
+        match icons::app_icon(ui.ctx(), exe, pixels) {
             AppIcon::Ready(texture) => {
                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                ui.painter().image(texture, rect, uv, egui::Color32::WHITE);
+                ui.painter().image(texture, square, uv, egui::Color32::WHITE);
                 return;
             }
             AppIcon::Unknown => {
-                c.backend.load_icon(exe);
-                icons::requested(ui.ctx(), exe);
+                c.backend.load_icon(exe, pixels);
+                icons::requested(ui.ctx(), exe, pixels);
             }
             AppIcon::Missing => {}
         }
@@ -198,7 +199,8 @@ fn empty_state(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
     let mut content = ui.new_child(egui::UiBuilder::new().max_rect(block).layout(egui::Layout::top_down(egui::Align::Center)));
     let ui = &mut content;
     ui.spacing_mut().item_spacing.y = t.space.item;
-    let (mark, _) = ui.allocate_exact_size(vec2(t.size.icon_lg * 1.6, t.size.icon_lg * 1.6), Sense::hover());
+    // Twice the large icon: the 24-grid drawing at a whole multiple of its grid stays sharp.
+    let (mark, _) = ui.allocate_exact_size(vec2(t.size.icon_lg * 2.0, t.size.icon_lg * 2.0), Sense::hover());
     icons::paint(ui, Icon::Split, mark.center(), mark.width(), t.text.faint);
     ui.label(RichText::new(tr("No apps go around the VPN yet")).family(theme::semibold()).size(t.font.heading));
     ui.label(RichText::new(tr("Add an app and its traffic uses your normal connection while everything else stays in the VPN.")).color(t.text.muted));

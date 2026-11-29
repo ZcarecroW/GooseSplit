@@ -30,6 +30,7 @@ pub const VIEW_TOGGLE_MODE: &str = "ui.view.toggleMode";
 pub const VIEW_TOGGLE_DOCK: &str = "ui.view.toggleDock";
 pub const TEST_RUN: &str = "ui.test.run";
 pub const HELP_PROJECT: &str = "ui.help.project";
+pub const HELP_UPDATES: &str = "ui.help.checkUpdates";
 pub const HELP_ABOUT: &str = "ui.help.about";
 
 pub struct MenuItem {
@@ -74,6 +75,7 @@ pub const CATALOG: &[MenuItem] = &[
     item("View", "Show or hide the side panel", VIEW_TOGGLE_DOCK, Some("F4")),
     item("View", "Test connection", TEST_RUN, Some("F5")),
     item("Help", "Project page", HELP_PROJECT, None),
+    item("Help", "Check for updates", HELP_UPDATES, None),
     item("Help", "About GooseSplit", HELP_ABOUT, None),
 ];
 
@@ -167,6 +169,7 @@ pub fn invoke(app: &mut App, c: &mut Controller, ctx: &egui::Context, id: &str) 
                 open(PROJECT_URL);
             }
         }
+        HELP_UPDATES => c.check_for_updates(),
         HELP_ABOUT => app.dialog = Some(Dialog::About),
         _ => {
             c.run(id, Value::Null);
