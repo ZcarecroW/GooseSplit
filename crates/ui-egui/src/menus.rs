@@ -13,7 +13,7 @@ use crate::app::App;
 use crate::controller::Controller;
 use crate::dialogs::Dialog;
 use crate::i18n::tr;
-use crate::theme::Mode;
+use crate::theme::Appearance;
 use crate::{FILE_EXTENSION, PROJECT_URL};
 
 pub const FILE_IMPORT: &str = "ui.file.import";
@@ -26,7 +26,11 @@ pub const RULE_ADD_PROGRAM: &str = "ui.rule.addProgram";
 pub const RULE_ADD_FOLDER: &str = "ui.rule.addFolder";
 pub const RULE_ADD_STORE: &str = "ui.rule.addStore";
 pub const PROFILE_RENAME: &str = "ui.profile.rename";
+/// Steps through the appearances (like Windows, light, dark): the title bar's button.
 pub const VIEW_TOGGLE_MODE: &str = "ui.view.toggleMode";
+pub const VIEW_APPEARANCE_SYSTEM: &str = "ui.view.appearanceSystem";
+pub const VIEW_APPEARANCE_LIGHT: &str = "ui.view.appearanceLight";
+pub const VIEW_APPEARANCE_DARK: &str = "ui.view.appearanceDark";
 pub const VIEW_TOGGLE_DOCK: &str = "ui.view.toggleDock";
 pub const TEST_RUN: &str = "ui.test.run";
 pub const HELP_PROJECT: &str = "ui.help.project";
@@ -71,7 +75,9 @@ pub const CATALOG: &[MenuItem] = &[
     command("Profile", commands::PROFILE_DUPLICATE),
     item("Profile", "Rename profile…", PROFILE_RENAME, Some("F2")),
     command("Profile", commands::PROFILE_REMOVE),
-    item("View", "Switch between light and dark", VIEW_TOGGLE_MODE, None),
+    item("View", "Appearance like Windows", VIEW_APPEARANCE_SYSTEM, None),
+    item("View", "Light appearance", VIEW_APPEARANCE_LIGHT, None),
+    item("View", "Dark appearance", VIEW_APPEARANCE_DARK, None),
     item("View", "Show or hide the side panel", VIEW_TOGGLE_DOCK, Some("F4")),
     item("View", "Test connection", TEST_RUN, Some("F5")),
     item("Help", "Project page", HELP_PROJECT, None),
@@ -121,6 +127,18 @@ pub fn enabled(app: &App, c: &Controller, id: &str) -> bool {
     }
 }
 
+/// For a menu item that is one of several choices: whether it is the chosen one. Such an item is
+/// drawn as a radio button.
+fn checked(app: &App, id: &str) -> Option<bool> {
+    let appearance = match id {
+        VIEW_APPEARANCE_SYSTEM => Appearance::System,
+        VIEW_APPEARANCE_LIGHT => Appearance::Light,
+        VIEW_APPEARANCE_DARK => Appearance::Dark,
+        _ => return None,
+    };
+    Some(app.ui.appearance == appearance)
+}
+
 /// Runs a menu command the way a click on its menu item does.
 pub fn invoke(app: &mut App, c: &mut Controller, ctx: &egui::Context, id: &str) {
     if app.dialog.is_some() || !enabled(app, c, id) {
@@ -158,7 +176,10 @@ pub fn invoke(app: &mut App, c: &mut Controller, ctx: &egui::Context, id: &str) 
             }
         }
         PROFILE_RENAME => app.dialog = Some(Dialog::RenameProfile { name: c.session.document().active_profile().name.clone() }),
-        VIEW_TOGGLE_MODE => app.ui.mode = if app.ui.mode == Mode::Dark { Mode::Light } else { Mode::Dark },
+        VIEW_TOGGLE_MODE => app.ui.appearance = app.ui.appearance.next(),
+        VIEW_APPEARANCE_SYSTEM => app.ui.appearance = Appearance::System,
+        VIEW_APPEARANCE_LIGHT => app.ui.appearance = Appearance::Light,
+        VIEW_APPEARANCE_DARK => app.ui.appearance = Appearance::Dark,
         VIEW_TOGGLE_DOCK => app.ui.show_dock = !app.ui.show_dock,
         TEST_RUN => {
             c.backend.run_test(&mut c.live);
@@ -215,6 +236,12 @@ pub fn menu_bar(app: &mut App, c: &mut Controller, ui: &mut egui::Ui) {
         for menu in MENUS {
             ui.menu_button(tr(menu), |ui| {
                 for entry in CATALOG.iter().filter(|entry| entry.menu == *menu) {
+                    if let Some(checked) = checked(app, entry.id) {
+                        if ui.radio(checked, tr(label_of(entry))).clicked() {
+                            clicked = Some(entry.id);
+                        }
+                        continue;
+                    }
                     let mut button = egui::Button::new(tr(label_of(entry)));
                     if let Some(shortcut) = shortcut_of(entry) {
                         button = button.shortcut_text(ui.ctx().format_shortcut(&shortcut));

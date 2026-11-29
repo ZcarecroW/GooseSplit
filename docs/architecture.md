@@ -108,7 +108,9 @@ The hand-over:
 
 ## Text and icons
 
-Text is drawn in Windows' own Segoe UI and Consolas (`winsys::fonts`), which carry hinting instructions, with egui's hinting on and every glyph on a whole pixel. Each icon exists twice, drawn for a 24-pixel grid (Nucleo Core) and a 16-pixel grid (Nucleo Classic); `icons.rs` rasterises the one that fits the pixel size, at exactly that size, and paints it on whole pixels. Icon sizes in `theme.rs` are grid sizes. A line icon scaled to any other size smears its strokes across two pixels.
+Text is drawn in Windows' own Segoe UI and Consolas (`winsys::fonts`), which carry hinting instructions, with egui's hinting on and every glyph on a whole pixel. Each icon exists twice, drawn for a 24-pixel grid (Nucleo Core) and a 16-pixel grid (Nucleo Classic). The SVGs are rasterised at run time, but being vector art does not make them sharp: a line icon scaled by anything but a whole number smears its strokes across two pixels. So `icons.rs` draws an icon at the whole multiple of 16 or 24 pixels nearest to its true size (16 points are 16 pixels at 100 %, 16 at 125 %, 24 at 150 %, 24 at 175 %, 32 at 200 %; at most a fifth off), rasterises the grid that fits, at exactly that size, and paints it on whole pixels. Icon sizes in `theme.rs` are grid sizes. Program icons are bitmaps from Windows, asked for at their exact pixel size.
+
+The appearance is a window preference (`UiState::appearance`): like Windows (the default), light or dark. "Like Windows" reads the app mode eframe reports and follows a change while the app runs.
 
 ## What is not automated
 

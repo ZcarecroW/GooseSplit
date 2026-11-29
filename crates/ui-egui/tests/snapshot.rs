@@ -18,7 +18,7 @@ use goosesplit_splitdrv::{Adapter, AdapterKind, DriverState, ExcludedProcess, Lo
 use goosesplit_ui_egui::app::DockTab;
 use goosesplit_ui_egui::backend::{FirewallView, Loadable, TestResult, UpdateState};
 use goosesplit_ui_egui::dialogs::Dialog;
-use goosesplit_ui_egui::theme::Mode;
+use goosesplit_ui_egui::theme::Appearance;
 use goosesplit_ui_egui::{App, UiState};
 use goosesplit_winsys::apps::RunningApp;
 use goosesplit_winsys::connections::{Connection, Proto};
@@ -80,8 +80,8 @@ fn engaged() -> Status {
 }
 
 /// An app with three rules, the first one selected, and a made-up live system.
-fn filled(mode: Mode, tab: DockTab) -> App {
-    let mut app = App::headless(UiState { mode, dock_tab: tab, ..UiState::default() });
+fn filled(appearance: Appearance, tab: DockTab) -> App {
+    let mut app = App::headless(UiState { appearance, dock_tab: tab, ..UiState::default() });
     let firefox = app.run(commands::RULE_ADD, json!({ "kind": "exe", "target": FIREFOX, "name": "Firefox" })).unwrap()["id"].as_u64().unwrap();
     let steam = app.run(commands::RULE_ADD, json!({ "kind": "folder", "target": STEAM, "name": "Steam library" })).unwrap()["id"].as_u64().unwrap();
     let netflix = app.run(commands::RULE_ADD, json!({ "kind": "storeApp", "target": NETFLIX, "name": "Netflix" })).unwrap()["id"].as_u64().unwrap();
@@ -191,6 +191,11 @@ fn newer_release() -> Release {
 }
 
 fn render(app: App, size: [f32; 2], path: &std::path::Path) {
+    render_scaled(app, size, 1.0, path);
+}
+
+/// Renders at a display scaling (`ppp` pixels per point; 1.5 is Windows' 150 %).
+fn render_scaled(app: App, size: [f32; 2], ppp: f32, path: &std::path::Path) {
     // `build_eframe` runs the app as eframe does (`logic`, then `ui`) on the whole window. The
     // `build_ui_state` harness the other tests use wraps the UI in an 8 px frame.
     let mut harness = Harness::builder()
@@ -201,7 +206,7 @@ fn render(app: App, size: [f32; 2], path: &std::path::Path) {
             goosesplit_ui_egui::theme::install_fonts(ctx, faces);
         })
         .with_size(egui::vec2(size[0], size[1]))
-        .with_pixels_per_point(1.0)
+        .with_pixels_per_point(ppp)
         .wgpu()
         .build_eframe(|_| app);
     harness.run();
@@ -217,10 +222,10 @@ fn window_states() {
     };
     std::fs::create_dir_all(&dir).unwrap();
     let window = [1180.0, 720.0];
-    render(filled(Mode::Dark, DockTab::Details), window, &dir.join("window-dark.png"));
-    render(filled(Mode::Light, DockTab::Connections), window, &dir.join("window-light.png"));
-    render(filled(Mode::Dark, DockTab::Firewall), window, &dir.join("window-firewall.png"));
-    render(filled(Mode::Dark, DockTab::Log), window, &dir.join("window-log.png"));
+    render(filled(Appearance::Dark, DockTab::Details), window, &dir.join("window-dark.png"));
+    render(filled(Appearance::Light, DockTab::Connections), window, &dir.join("window-light.png"));
+    render(filled(Appearance::Dark, DockTab::Firewall), window, &dir.join("window-firewall.png"));
+    render(filled(Appearance::Dark, DockTab::Log), window, &dir.join("window-log.png"));
 
     // A first start: no rules, no driver.
     let empty = App::headless(UiState::default());
@@ -238,20 +243,25 @@ fn window_states() {
         ("dialog-about", || Dialog::About),
     ];
     for (name, dialog) in dialogs {
-        let mut app = filled(Mode::Dark, DockTab::Details);
+        let mut app = filled(Appearance::Dark, DockTab::Details);
         app.dialog = Some(dialog());
         render(app, window, &dir.join(format!("{name}.png")));
     }
-    render(filled(Mode::Dark, DockTab::Details), [720.0, 480.0], &dir.join("window-minimum.png"));
-    let mut tall = filled(Mode::Dark, DockTab::Details);
+    render(filled(Appearance::Dark, DockTab::Details), [720.0, 480.0], &dir.join("window-minimum.png"));
+    let mut tall = filled(Appearance::Dark, DockTab::Details);
     tall.dialog = Some(Dialog::Settings);
     render(tall, [720.0, 480.0], &dir.join("dialog-settings-minimum.png"));
 
     // A new version on offer, and the same while it downloads.
-    let offered = filled(Mode::Light, DockTab::Details);
+    let offered = filled(Appearance::Light, DockTab::Details);
     App::lock(&offered.controller).live.update = UpdateState::Available(newer_release());
     render(offered, window, &dir.join("window-update.png"));
-    let downloading = filled(Mode::Dark, DockTab::Details);
+    let downloading = filled(Appearance::Dark, DockTab::Details);
     App::lock(&downloading.controller).live.update = UpdateState::Downloading { release: newer_release(), done: 1_800_000, total: 5_000_000 };
     render(downloading, window, &dir.join("window-update-downloading.png"));
+
+    // Windows' display scalings other than 100 %: text and icons must stay sharp.
+    for (percent, ppp) in [(125, 1.25), (150, 1.5), (175, 1.75)] {
+        render_scaled(filled(Appearance::Dark, DockTab::Firewall), window, ppp, &dir.join(format!("window-{percent}.png")));
+    }
 }

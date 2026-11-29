@@ -17,7 +17,7 @@ use crate::controller::Controller;
 use crate::i18n::{tr, trf};
 use crate::icons::Icon;
 use crate::rules::paint_app_icon;
-use crate::theme::{self, Tokens};
+use crate::theme::{self, Appearance, Tokens};
 use crate::widgets::{self, Tone, Variant};
 use crate::{APP_NAME, PROJECT_URL};
 
@@ -306,7 +306,7 @@ fn settings(app: &mut App, c: &mut Controller, ctx: &egui::Context, t: &Tokens) 
     let max_body = (ctx.content_rect().height() - chrome).max(t.size.row_tall);
     let outcome = frame(ctx, t, "settings", tr("Settings"), t.size.dialog_width, |ui| {
         egui::ScrollArea::vertical().id_salt("settings-body").max_height(max_body).auto_shrink([false, true]).show(ui, |ui| {
-            settings_body(c, ui, t, &settings, &mut remove_driver);
+            settings_body(c, ui, t, &settings, &mut app.ui.appearance, &mut remove_driver);
         });
         footer(ui, t, &[(tr("Close"), Variant::Primary, true)], true).map(|_| true)
     });
@@ -317,7 +317,14 @@ fn settings(app: &mut App, c: &mut Controller, ctx: &egui::Context, t: &Tokens) 
     matches!(outcome, Outcome::Open)
 }
 
-fn settings_body(c: &mut Controller, ui: &mut Ui, t: &Tokens, settings: &goosesplit_core::Settings, remove_driver: &mut bool) {
+fn settings_body(
+    c: &mut Controller,
+    ui: &mut Ui,
+    t: &Tokens,
+    settings: &goosesplit_core::Settings,
+    appearance: &mut Appearance,
+    remove_driver: &mut bool,
+) {
     let adapters = c.live.status.adapters.clone();
     let detected = c.live.status.tunnel.as_ref().map(|adapter| adapter.name.clone());
     {
@@ -359,6 +366,19 @@ fn settings_body(c: &mut Controller, ui: &mut Ui, t: &Tokens, settings: &goosesp
             tr("The window stays hidden until you open it from the icon."),
         ) {
             c.run(commands::SETTINGS_SET_START_MINIMIZED, Value::Null);
+        }
+
+        // A preference of this window, not configuration: no engine command, no undo step.
+        heading(ui, t, tr("Appearance"));
+        let looks = [
+            (Appearance::System, tr("Like Windows (light or dark, as set in Windows)")),
+            (Appearance::Light, tr("Light")),
+            (Appearance::Dark, tr("Dark")),
+        ];
+        for (look, label) in looks {
+            if ui.radio(*appearance == look, label).clicked() {
+                *appearance = look;
+            }
         }
 
         heading(ui, t, tr("Updates"));

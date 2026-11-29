@@ -20,7 +20,7 @@ use crate::controller::Controller;
 use crate::dialogs::Dialog;
 use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
-use crate::theme::{self, Density, Mode, Tokens};
+use crate::theme::{self, Appearance, Density, Mode, Tokens};
 use crate::widgets::{self, Tone, Variant};
 use crate::{APP_NAME, dialogs, dock, menus, rules, window};
 
@@ -52,7 +52,8 @@ pub enum DockTab {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
-    pub mode: Mode,
+    /// Replaces the `mode` (dark or light) of 0.1.2 and before, which is no longer read.
+    pub appearance: Appearance,
     pub density: Density,
     pub show_dock: bool,
     pub dock_tab: DockTab,
@@ -60,7 +61,7 @@ pub struct UiState {
 
 impl Default for UiState {
     fn default() -> Self {
-        Self { mode: Mode::Dark, density: Density::Compact, show_dock: true, dock_tab: DockTab::Details }
+        Self { appearance: Appearance::System, density: Density::Compact, show_dock: true, dock_tab: DockTab::Details }
     }
 }
 
@@ -169,9 +170,11 @@ impl App {
 
     /// The part of a frame that is not drawing: appearance, incoming data, shortcuts, closing.
     pub fn step(&mut self, ctx: &egui::Context) {
-        if self.applied != Some((self.ui.mode, self.ui.density)) {
-            theme::apply(ctx, self.ui.mode, self.ui.density);
-            self.applied = Some((self.ui.mode, self.ui.density));
+        // Windows tells the window when its app mode changes; "like Windows" follows on that frame.
+        let mode = self.ui.appearance.mode(ctx.system_theme());
+        if self.applied != Some((mode, self.ui.density)) {
+            theme::apply(ctx, mode, self.ui.density);
+            self.applied = Some((mode, self.ui.density));
         }
         // The windowing layer shows the window after its first frame whatever it was asked, so a
         // start in the notification area hides it right after that.
@@ -295,8 +298,12 @@ impl App {
                 if widgets::icon_button(ui, Icon::Gear, tr("Settings"), t.size.control_md, false).clicked() {
                     menus::invoke(self, c, &ctx, menus::APP_SETTINGS);
                 }
-                let (icon, label) =
-                    if self.ui.mode == Mode::Dark { (Icon::Sun, "Switch to the light look") } else { (Icon::Moon, "Switch to the dark look") };
+                // The icon shows the appearance chosen now; a click moves to the next one.
+                let (icon, label) = match self.ui.appearance {
+                    Appearance::System => (Icon::Contrast, "Appearance: like Windows. Click for light"),
+                    Appearance::Light => (Icon::Sun, "Appearance: light. Click for dark"),
+                    Appearance::Dark => (Icon::Moon, "Appearance: dark. Click to follow Windows"),
+                };
                 if widgets::icon_button(ui, icon, tr(label), t.size.control_md, false).clicked() {
                     menus::invoke(self, c, &ctx, menus::VIEW_TOGGLE_MODE);
                 }

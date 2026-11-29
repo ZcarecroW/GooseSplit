@@ -20,11 +20,43 @@ const fn hexa(rgb: u32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied_const(r, g, b, a)
 }
 
+/// The colours the window is drawn in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
     #[default]
     Dark,
     Light,
+}
+
+/// The appearance the user chose: like Windows (its app mode, which can change while the app
+/// runs), or always light or dark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    /// The colours to draw in, given the mode Windows reports (`None`: not known, drawn dark).
+    pub fn mode(self, system: Option<egui::Theme>) -> Mode {
+        match self {
+            Appearance::Light => Mode::Light,
+            Appearance::Dark => Mode::Dark,
+            Appearance::System if system == Some(egui::Theme::Light) => Mode::Light,
+            Appearance::System => Mode::Dark,
+        }
+    }
+
+    /// The next one in the order the title bar's button steps through.
+    pub fn next(self) -> Self {
+        match self {
+            Appearance::System => Appearance::Light,
+            Appearance::Light => Appearance::Dark,
+            Appearance::Dark => Appearance::System,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

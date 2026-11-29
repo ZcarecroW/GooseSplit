@@ -128,7 +128,7 @@ fn rule_details(c: &mut Controller, ui: &mut Ui, t: &Tokens, rule: &Rule) {
     section(ui, target_label, t);
     ui.horizontal(|ui| {
         if widgets::icon_button(ui, Icon::Copy, tr("Copy to the clipboard"), t.size.control_md, false).clicked() {
-            ui.ctx().copy_text(rule.target.clone());
+            copy(c, ui, rule.target.clone());
         }
         ui.add(egui::Label::new(RichText::new(&rule.target).family(egui::FontFamily::Monospace).size(t.font.mono).color(t.text.muted)).wrap());
     });
@@ -256,10 +256,16 @@ fn firewall(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
         Loadable::Loading => return drop(ui.label(faint(tr("Reading the firewall rules…"), t))),
         Loadable::Idle => return drop(ui.label(faint(tr("The firewall rules have not been read yet."), t))),
     };
-    firewall_report(ui, t, &view);
+    firewall_report(c, ui, t, &view);
 }
 
-fn firewall_report(ui: &mut Ui, t: &Tokens, view: &FirewallView) {
+/// Puts `text` on the clipboard and says so: the button itself shows nothing.
+fn copy(c: &mut Controller, ui: &Ui, text: String) {
+    c.live.notices.push((trf("Copied: {text}", &[("text", &text)]), false));
+    ui.ctx().copy_text(text);
+}
+
+fn firewall_report(c: &mut Controller, ui: &mut Ui, t: &Tokens, view: &FirewallView) {
     section(ui, tr("Direct connection"), t);
     let adapter = view.direct_adapter.clone().unwrap_or_else(|| tr("none").to_owned());
     widgets::property_row(ui, tr("Adapter"), |ui, _| drop(ui.label(adapter)));
@@ -304,7 +310,7 @@ fn firewall_report(ui: &mut Ui, t: &Tokens, view: &FirewallView) {
         ui.horizontal(|ui| {
             let label = trf("Copy the path of {name}", &[("name", &exe.file_name().unwrap_or_default().to_string_lossy())]);
             if widgets::icon_button(ui, Icon::Copy, &label, t.size.control_md, false).clicked() {
-                ui.ctx().copy_text(exe.display().to_string());
+                copy(c, ui, exe.display().to_string());
             }
             ui.add(egui::Label::new(RichText::new(exe.display().to_string()).family(egui::FontFamily::Monospace).size(t.font.mono)).wrap());
         });

@@ -157,3 +157,29 @@ fn caption_buttons_are_named_for_assistive_technology() {
         harness.get_by_label(label);
     }
 }
+
+#[test]
+fn like_windows_follows_windows_while_the_app_runs_and_the_title_bar_steps_through_the_appearances() {
+    use goosesplit_ui_egui::theme::{Mode, Tokens};
+    let mut harness = harness();
+    let mode = |harness: &Harness<'_, App>| Tokens::get(&harness.ctx).mode;
+    // Windows switches its app mode while the window is open.
+    harness.input_mut().system_theme = Some(egui::Theme::Light);
+    harness.run();
+    assert_eq!(mode(&harness), Mode::Light);
+    harness.input_mut().system_theme = Some(egui::Theme::Dark);
+    harness.run();
+    assert_eq!(mode(&harness), Mode::Dark);
+
+    // The title bar's button: like Windows, light, dark, like Windows again.
+    harness.get_by_label("Appearance: like Windows. Click for light").click();
+    harness.run();
+    assert_eq!(mode(&harness), Mode::Light, "a chosen look wins over Windows' mode");
+    harness.get_by_label("Appearance: light. Click for dark").click();
+    harness.run();
+    harness.get_by_label("Appearance: dark. Click to follow Windows").click();
+    harness.run();
+    harness.input_mut().system_theme = Some(egui::Theme::Light);
+    harness.run();
+    assert_eq!(mode(&harness), Mode::Light);
+}

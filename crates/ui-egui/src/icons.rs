@@ -2,10 +2,12 @@
 //! `ATTRIBUTION.md` for the licence.
 //!
 //! Every icon comes twice, drawn for two pixel grids: Nucleo Core on a 24 grid and Nucleo
-//! Classic on a 16 grid. A line icon is only sharp when its strokes land on whole pixels, which
-//! happens at its own grid size and whole multiples of it; scaled to anything else its lines
-//! smear across two pixels. So each size is rasterised from the grid that fits it best, at
-//! exactly the number of pixels it covers, and painted on whole pixels.
+//! Classic on a 16 grid. Being SVG is not enough for sharpness: a line icon is only sharp when
+//! its strokes land on whole pixels, which happens at its own grid size and whole multiples of
+//! it. Scaled by anything else (16 points at 125 % are 20 pixels) its lines smear across two
+//! pixels. So an icon is drawn at the nearest pixel size that is a whole multiple of a grid
+//! (16, 24, 32, 48, 64 …), up to a fifth smaller or larger than asked, rasterised from that grid
+//! at exactly that many pixels, and painted on whole pixels.
 //!
 //! The SVGs are white; each is rasterised once per size and tinted when painted. App icons
 //! (the programs' own, colourful ones) live here too, as textures made from what Windows returns.
@@ -43,8 +45,8 @@ macro_rules! icons {
 icons! {
     Window => "window", WindowPlus => "window-plus", File => "file", Folder => "folder", Shop => "shop", Trash => "trash",
     Gear => "gear", Sun => "sun", Moon => "moon", Magnifier => "magnifier", Info => "circle-info", Warning => "triangle-warning",
-    CircleCheck => "circle-check", Refresh => "refresh", Copy => "copy", Download => "download", Split => "split",
-    Layers => "layers", Gauge => "gauge-2", ExternalLink => "external-link",
+    CircleCheck => "circle-check", Refresh => "refresh", Copy => "copy-2", Download => "download", Split => "split",
+    Layers => "layers", Gauge => "gauge-2", ExternalLink => "external-link", Contrast => "adjust-contrast-2",
 }
 
 /// The icon textures made so far.
@@ -60,23 +62,35 @@ fn cache(ctx: &Context) -> Arc<Mutex<Cache>> {
     ctx.data_mut(|data| data.get_temp_mut_or_default::<Arc<Mutex<Cache>>>(egui::Id::NULL).clone())
 }
 
-/// The whole-pixel square for an icon `size` points wide centred on `center`, and how many
+/// The whole-pixel square for an image `size` points wide centred on `center`, and how many
 /// pixels wide it is. Painting into it maps one texel to one pixel, so nothing is resampled.
+/// For program icons, which Windows draws at any size; interface icons use [`glyph_pixels`].
 pub fn pixel_square(ctx: &Context, center: Pos2, size: f32) -> (Rect, u32) {
-    square_at(ctx.pixels_per_point(), center, size)
+    let ppp = ctx.pixels_per_point();
+    square_at(ppp, center, (size * ppp).round().clamp(8.0, 256.0) as u32)
 }
 
-fn square_at(ppp: f32, center: Pos2, size: f32) -> (Rect, u32) {
-    let pixels = (size * ppp).round().clamp(8.0, 256.0) as u32;
+fn square_at(ppp: f32, center: Pos2, pixels: u32) -> (Rect, u32) {
     let side = pixels as f32 / ppp;
     let corner = |at: f32| ((at - side / 2.0) * ppp).round() / ppp;
     (Rect::from_min_size(pos2(corner(center.x), corner(center.y)), Vec2::splat(side)), pixels)
 }
 
-/// Whether an icon `pixels` wide is drawn from the 16 grid rather than the 24 grid: at sizes up
-/// to 20 pixels, and at whole multiples of 16 that are not multiples of 24 (32, 64).
+/// The pixel size an interface icon `size` points wide is drawn at with `ppp` pixels per point:
+/// the whole multiple of 16 or 24 nearest to its true size, the smaller one on a tie.
+fn glyph_pixels(ppp: f32, size: f32) -> u32 {
+    let wanted = (size * ppp).clamp(16.0, 256.0);
+    (16..=256u32)
+        .filter(|pixels| pixels.is_multiple_of(16) || pixels.is_multiple_of(24))
+        .min_by(|a, b| (*a as f32 - wanted).abs().total_cmp(&(*b as f32 - wanted).abs()).then(a.cmp(b)))
+        .unwrap_or(16)
+}
+
+/// Whether an icon `pixels` wide is drawn from the 16 grid rather than the 24 grid: at sizes
+/// that are not whole multiples of 24 (16, 32, 64, 80). The 24 grid has more detail, so it
+/// wins where both fit (48, 96).
 fn from_16_grid(pixels: u32) -> bool {
-    pixels <= 20 || (pixels.is_multiple_of(16) && !pixels.is_multiple_of(24))
+    !pixels.is_multiple_of(24)
 }
 
 /// The icon as a white-on-transparent image `pixels` wide and high.
@@ -92,9 +106,10 @@ fn rasterize_svg(svg: &[u8], pixels: u32) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_premultiplied([pixels as usize, pixels as usize], pixmap.data()))
 }
 
-/// Paints `icon` centred on `center`, about `size` points wide, in `tint`.
+/// Paints `icon` centred on `center`, about `size` points wide (see [`glyph_pixels`]), in `tint`.
 pub fn paint(ui: &Ui, icon: Icon, center: Pos2, size: f32, tint: Color32) {
-    let (rect, pixels) = pixel_square(ui.ctx(), center, size);
+    let ppp = ui.ctx().pixels_per_point();
+    let (rect, pixels) = square_at(ppp, center, glyph_pixels(ppp, size));
     let cache = cache(ui.ctx());
     let texture = {
         let mut cache = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -270,11 +285,40 @@ mod tests {
         assert!(own_16 > scaled + 0.25 && own_24 > scaled + 0.25, "{shares}");
     }
 
+    /// Windows' display scalings.
+    const SCALINGS: [f32; 9] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0, 3.5];
+
+    #[test]
+    fn at_every_display_scaling_icons_are_drawn_at_a_whole_multiple_of_their_grid() {
+        for ppp in SCALINGS {
+            for size in [16.0, 24.0, 48.0] {
+                let pixels = glyph_pixels(ppp, size);
+                let grid = if from_16_grid(pixels) { 16 } else { 24 };
+                assert!(pixels.is_multiple_of(grid), "{size} points at {ppp}: {pixels} pixels from the {grid} grid");
+                let off = (pixels as f32 / (size * ppp) - 1.0).abs();
+                assert!(off <= 0.2 + 1e-3, "{size} points at {ppp}: {pixels} pixels is {off} off");
+            }
+        }
+    }
+
+    #[test]
+    fn at_150_percent_an_icon_is_sharper_snapped_than_at_its_exact_size() {
+        // The question "would SVG not stay sharp at 150 %?": 24 points are 36 pixels there, and
+        // the 24 grid scaled by 1.5 puts half its strokes between two pixels.
+        let solid_share = |image: ColorImage| {
+            let inked: Vec<u8> = image.pixels.iter().map(|pixel| pixel.a()).filter(|alpha| *alpha > 0).collect();
+            inked.iter().filter(|alpha| **alpha > 230).count() as f32 / inked.len() as f32
+        };
+        let pixels = glyph_pixels(1.5, 24.0);
+        let (exact, snapped) = (solid_share(rasterize_svg(Icon::Window.svg(), 36).unwrap()), solid_share(rasterize(Icon::Window, pixels).unwrap()));
+        assert!(snapped > exact + 0.15, "36 pixels from the 24 grid: {exact}, {pixels} pixels snapped: {snapped}");
+    }
+
     #[test]
     fn icon_squares_cover_whole_pixels_wherever_they_are_centred() {
-        for ppp in [1.0, 1.25, 1.5, 2.0] {
+        for ppp in SCALINGS {
             for center in [pos2(10.0, 10.0), pos2(10.3, 7.5), pos2(101.75, 33.1)] {
-                let (rect, pixels) = square_at(ppp, center, 16.0);
+                let (rect, pixels) = square_at(ppp, center, glyph_pixels(ppp, 16.0));
                 let whole = |value: f32| ((value * ppp) - (value * ppp).round()).abs() < 1e-3;
                 assert!(whole(rect.min.x) && whole(rect.min.y), "{rect:?} at {ppp}");
                 assert!(((rect.width() * ppp) - pixels as f32).abs() < 1e-3);

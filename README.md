@@ -54,11 +54,13 @@ On first start the app offers to **install the driver**. It checks the driver fi
 
 Closing the window hides it to the notification area; the rules keep working. Quit from the icon's menu or with File → Quit.
 
+The window looks light or dark like Windows' own apps (Settings → Personalisation → Colours) and follows when that changes. The button beside the gear in the title bar, View, and Settings → Appearance fix it to light or dark instead. Text and icons stay sharp at every display scaling.
+
 ### Windows Firewall and Windows Firewall Control
 
 An excluded app leaves through your normal network adapter. Windows Firewall therefore judges it by the rules for *that* network's profile (Public, Private or Domain), which can differ from the VPN connection's. If you block outbound connections by default, as the stricter modes of Windows Firewall Control do, an excluded app needs an **outbound allow rule that covers that profile**.
 
-The **Firewall** tab reads your firewall rules and lists the excluded programs that would be blocked, with their full paths to copy. For each one, create a rule in Windows Firewall Control: Rules Panel → new rule → Program = the path, Direction = Outbound, Action = Allow, Location = the profile shown (or All).
+The **Firewall** tab reads your firewall rules and lists the excluded programs that would be blocked, each with a button that copies its full path. For each one, create a rule in Windows Firewall Control: Rules Panel → new rule → Program = the path, Direction = Outbound, Action = Allow, Location = the profile shown (or All).
 
 For **Test connection** itself, two of GooseSplit's own programs need to reach the internet on port 80 (`icanhazip.com`, `checkip.amazonaws.com` or `api.ipify.org`): `goosesplit.exe` through the VPN and `goosesplit-probe.exe` through the direct connection. For **updates**, `goosesplit.exe` needs HTTPS (port 443) to `api.github.com`, `github.com` and GitHub's file host `release-assets.githubusercontent.com`.
 
