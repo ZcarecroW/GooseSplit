@@ -1,0 +1,518 @@
+//! The app's window: a title bar with the menu, a toolbar, the list of rules, a dock with
+//! details and diagnostics, and a status bar.
+//!
+//! The window owns nothing but its own interface state. The configuration, the driver and
+//! everything else live in the [`Controller`]; panels read it and change it only through
+//! [`Controller::run`].
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use egui::{Align, Align2, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, vec2};
+use goosesplit_engine::commands;
+use goosesplit_splitdrv::DriverState;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::backend::Loadable;
+use crate::controller::Controller;
+use crate::dialogs::Dialog;
+use crate::i18n::{tr, trf};
+use crate::icons::{self, Icon};
+use crate::theme::{self, Density, Mode, Tokens};
+use crate::widgets::{self, Tone, Variant};
+use crate::{APP_NAME, dialogs, dock, menus, rules, window};
+
+const STORAGE_KEY: &str = "ui";
+/// Seconds a toast stays.
+const TOAST_SECONDS: f64 = 5.0;
+/// Distance of the toasts from the window's bottom edge.
+const TOAST_OFFSET: f32 = 48.0;
+/// The frame at which a window that starts hidden is hidden: the first one after it appeared.
+const FRAMES_BEFORE_HIDING: u8 = 2;
+/// The window redraws at least this often while it is shown.
+const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Below this window width the toolbar's add buttons show icons only.
+const TOOLBAR_COMPACT_BELOW: f32 = 1080.0;
+/// Below this window width the dock is hidden to leave room for the rules.
+const DOCK_HIDDEN_BELOW: f32 = 760.0;
+
+/// The dock's tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DockTab {
+    #[default]
+    Details,
+    Connections,
+    Firewall,
+    Log,
+}
+
+/// Interface state that survives restarts. Everything here is a preference, never configuration.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UiState {
+    pub mode: Mode,
+    pub density: Density,
+    pub show_dock: bool,
+    pub dock_tab: DockTab,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self { mode: Mode::Dark, density: Density::Compact, show_dock: true, dock_tab: DockTab::Details }
+    }
+}
+
+pub type Pick = Box<dyn Fn() -> Option<PathBuf>>;
+pub type PickSave = Box<dyn Fn(&str) -> Option<PathBuf>>;
+pub type OpenUrl = Box<dyn Fn(&str)>;
+
+/// What the platform provides. The desktop binary fills these in; tests leave them empty.
+#[derive(Default)]
+pub struct Services {
+    /// Asks for a program (`.exe`) to exclude.
+    pub pick_program: Option<Pick>,
+    /// Asks for a folder to exclude.
+    pub pick_folder: Option<Pick>,
+    /// Asks for a configuration file to import.
+    pub pick_import: Option<Pick>,
+    /// Asks where to export the configuration; the argument is the suggested file name.
+    pub pick_export: Option<PickSave>,
+    /// Opens a web page in the user's browser.
+    pub open_url: Option<OpenUrl>,
+    /// Hides the window to the notification area. Without it, closing the window quits.
+    pub hide: Option<Box<dyn Fn()>>,
+    /// Set from outside the window (the notification-area menu) to ask the app to quit.
+    pub quit_requested: Option<Arc<AtomicBool>>,
+    /// Told whenever the main switch changes, to keep the notification-area menu's check mark right.
+    pub enabled_changed: Option<Box<dyn Fn(bool)>>,
+}
+
+struct Toast {
+    message: String,
+    error: bool,
+    expires_at: f64,
+}
+
+pub struct App {
+    pub controller: Arc<Mutex<Controller>>,
+    pub ui: UiState,
+    pub services: Services,
+    /// The open dialog, if any.
+    pub dialog: Option<Dialog>,
+    toasts: Vec<Toast>,
+    /// The appearance last given to egui, to restyle only on change.
+    applied: Option<(Mode, Density)>,
+    /// Hide the window to the notification area as soon as it has appeared (`--minimized`).
+    pub start_hidden: bool,
+    /// Frames drawn so far, up to the few that matter at the start.
+    frames: u8,
+    /// The window is really closing, not hiding.
+    quitting: bool,
+    /// The main switch as `Services::enabled_changed` last heard it.
+    told_enabled: Option<bool>,
+    /// When the connections tab last asked for fresh data (egui time).
+    pub(crate) connections_asked: f64,
+    /// What the firewall tab's report was made for: (programs, direct adapter).
+    pub(crate) firewall_for: Option<(usize, Option<u32>)>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, controller: Arc<Mutex<Controller>>, services: Services) -> Self {
+        let ui = cc.storage.and_then(|storage| eframe::get_value(storage, STORAGE_KEY)).unwrap_or_default();
+        let mut app = Self::with(controller, ui);
+        app.services = services;
+        app
+    }
+
+    /// The app without a window's services and without a driver: tests and offscreen rendering.
+    pub fn headless(ui: UiState) -> Self {
+        Self::with(Arc::new(Mutex::new(Controller::headless())), ui)
+    }
+
+    fn with(controller: Arc<Mutex<Controller>>, ui: UiState) -> Self {
+        Self {
+            controller,
+            ui,
+            services: Services::default(),
+            dialog: None,
+            toasts: Vec::new(),
+            applied: None,
+            start_hidden: false,
+            frames: 0,
+            quitting: false,
+            told_enabled: None,
+            connections_asked: f64::NEG_INFINITY,
+            firewall_for: None,
+        }
+    }
+
+    /// The controller, for this frame. A panic elsewhere while it was locked leaves plain data.
+    pub fn lock(controller: &Arc<Mutex<Controller>>) -> MutexGuard<'_, Controller> {
+        controller.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Runs an engine command from outside a frame (tests, scripts).
+    pub fn run(&mut self, id: &str, params: Value) -> Option<Value> {
+        Self::lock(&self.controller).run(id, params)
+    }
+
+    /// Really quits (the close button only hides the window when there is a notification-area icon).
+    pub fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    // --- Frame -------------------------------------------------------------------------------
+
+    /// The part of a frame that is not drawing: appearance, incoming data, shortcuts, closing.
+    pub fn step(&mut self, ctx: &egui::Context) {
+        if self.applied != Some((self.ui.mode, self.ui.density)) {
+            theme::apply(ctx, self.ui.mode, self.ui.density);
+            self.applied = Some((self.ui.mode, self.ui.density));
+        }
+        // The windowing layer shows the window after its first frame whatever it was asked, so a
+        // start in the notification area hides it right after that.
+        self.frames = self.frames.saturating_add(1);
+        if self.start_hidden && self.frames == FRAMES_BEFORE_HIDING {
+            self.start_hidden = false;
+            if let Some(hide) = &self.services.hide {
+                hide();
+            }
+        } else if self.start_hidden {
+            ctx.request_repaint();
+        }
+        // A slow heartbeat while the window is shown: a configuration changed by the CLI is
+        // picked up without waiting for the next mouse move. A hidden window draws no frames.
+        ctx.request_repaint_after(HEARTBEAT);
+        let controller = self.controller.clone();
+        let mut c = Self::lock(&controller);
+        c.tick();
+        for (exe, icon) in c.live.icons.drain(..) {
+            icons::store_app_icon(ctx, &exe, icon.as_ref());
+        }
+        let now = ctx.input(|input| input.time);
+        for (message, error) in c.live.notices.drain(..) {
+            // The same message twice in a row shows once, with a fresh timer.
+            self.toasts.retain(|toast| toast.message != message);
+            self.toasts.push(Toast { message, error, expires_at: now + TOAST_SECONDS });
+        }
+        if self.told_enabled != Some(c.enabled()) {
+            self.told_enabled = Some(c.enabled());
+            if let Some(tell) = &self.services.enabled_changed {
+                tell(c.enabled());
+            }
+        }
+        // Escape during a typing run takes the whole run back.
+        if c.session.in_gesture() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            c.session.cancel_gesture();
+        }
+        if self.dialog.is_none() {
+            menus::shortcuts(self, &mut c, ctx);
+        }
+        if self.services.quit_requested.as_ref().is_some_and(|flag| flag.swap(false, Ordering::Relaxed)) {
+            self.quit(ctx);
+        }
+        if ctx.input(|input| input.viewport().close_requested()) && !self.quitting {
+            match &self.services.hide {
+                // The close button hides: the rules keep working from the notification area.
+                Some(hide) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    hide();
+                }
+                None => self.quitting = true,
+            }
+        }
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let t = Tokens::get(&ctx);
+        let controller = self.controller.clone();
+        let mut c = Self::lock(&controller);
+        let c = &mut *c;
+        let chrome = Frame::NONE.fill(t.surface.chrome);
+        let bar = |id: &'static str, height: f32| egui::Panel::top(id).exact_size(height).resizable(false).frame(chrome);
+        bar("title-bar", t.size.bar_title).show(ui, |ui| self.title_bar(c, ui, &t));
+        bar("toolbar", t.size.bar_options).show(ui, |ui| self.toolbar(c, ui, &t));
+        if let Some((tone, text, action)) = attention(c) {
+            egui::Panel::top("banner").resizable(false).frame(Frame::NONE).show(ui, |ui| {
+                if widgets::banner(ui, tone, &text, action.map(|(label, _)| tr(label))) {
+                    match action.map(|(_, action)| action) {
+                        Some(Attention::InstallDriver) => c.backend.install_driver(),
+                        Some(Attention::Retry) => c.backend.refresh(),
+                        Some(Attention::ShowFirewall) => {
+                            self.ui.show_dock = true;
+                            self.ui.dock_tab = DockTab::Firewall;
+                        }
+                        None => {}
+                    }
+                }
+            });
+        }
+        egui::Panel::bottom("status-bar").exact_size(t.size.bar_status).resizable(false).frame(chrome).show(ui, |ui| status_bar(c, ui, &t));
+        if self.ui.show_dock && ctx.content_rect().width() >= DOCK_HIDDEN_BELOW {
+            let panel = Frame::NONE.fill(t.surface.panel);
+            egui::Panel::right("dock").exact_size(t.size.dock_column).resizable(false).frame(panel).show(ui, |ui| dock::show(self, c, ui, &t));
+        }
+        egui::CentralPanel::default().frame(Frame::NONE.fill(t.surface.canvas)).show(ui, |ui| rules::show(self, c, ui, &t));
+        dialogs::show(self, c, &ctx, &t);
+        self.show_toasts(&ctx, &t);
+        window::window_edges(&ctx);
+    }
+
+    fn title_bar(&mut self, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
+        window::title_bar_drag(ui);
+        let rect = ui.max_rect();
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, t.hairline());
+        ui.horizontal_centered(|ui| {
+            ui.add_space(window::leading_inset() + t.space.pad_panel);
+            let (mark, _) = ui.allocate_exact_size(vec2(t.size.icon_md, t.size.icon_md), Sense::hover());
+            icons::paint(ui, Icon::Split, mark.center(), t.size.icon_md, t.accent.text);
+            ui.label(RichText::new(APP_NAME).family(theme::semibold()).size(t.font.title));
+            menus::menu_bar(self, c, ui);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if window::draws_caption_buttons() {
+                    window::caption_buttons(ui, t.size.bar_title);
+                }
+                ui.add_space(t.space.inline);
+                let ctx = ui.ctx().clone();
+                if widgets::icon_button(ui, Icon::Gear, tr("Settings"), t.size.control_md, false).clicked() {
+                    menus::invoke(self, c, &ctx, menus::APP_SETTINGS);
+                }
+                let (icon, label) =
+                    if self.ui.mode == Mode::Dark { (Icon::Sun, "Switch to the light look") } else { (Icon::Moon, "Switch to the dark look") };
+                if widgets::icon_button(ui, icon, tr(label), t.size.control_md, false).clicked() {
+                    menus::invoke(self, c, &ctx, menus::VIEW_TOGGLE_MODE);
+                }
+            });
+        });
+    }
+
+    fn toolbar(&mut self, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
+        let rect = ui.max_rect();
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, t.hairline());
+        let compact = rect.width() < TOOLBAR_COMPACT_BELOW;
+        let ctx = ui.ctx().clone();
+        ui.horizontal_centered(|ui| {
+            ui.add_space(t.space.pad_panel);
+            let on = c.enabled();
+            if widgets::switch(ui, on, tr("Split tunneling")).clicked() {
+                c.run(commands::SPLIT_SET_ENABLED, Value::Null);
+            }
+            let ink = if on { t.text.normal } else { t.text.faint };
+            ui.label(RichText::new(tr("Split tunneling")).family(theme::semibold()).color(ink));
+            separator(ui, t);
+            self.profile_menu(c, ui, t);
+            separator(ui, t);
+            let adds = [
+                (Icon::WindowPlus, "Running app", "Add a running app…", menus::RULE_ADD_RUNNING),
+                (Icon::File, "Program", "Add a program…", menus::RULE_ADD_PROGRAM),
+                (Icon::Folder, "Folder", "Add a folder…", menus::RULE_ADD_FOLDER),
+                (Icon::Shop, "Store app", "Add a Store app…", menus::RULE_ADD_STORE),
+            ];
+            for (icon, short, long, id) in adds {
+                let clicked = if compact {
+                    widgets::icon_button(ui, icon, tr(long), t.size.control_md, false).clicked()
+                } else {
+                    widgets::button_with_icon(ui, icon, tr(short), Variant::Secondary).on_hover_text(tr(long)).clicked()
+                };
+                if clicked {
+                    menus::invoke(self, c, &ctx, id);
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(t.space.pad_panel);
+                if widgets::button_with_icon(ui, Icon::Gauge, tr("Test connection"), Variant::Secondary).clicked() {
+                    menus::invoke(self, c, &ctx, menus::TEST_RUN);
+                }
+            });
+        });
+    }
+
+    /// The active profile as a button that opens the list of profiles.
+    fn profile_menu(&mut self, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
+        ui.label(RichText::new(tr("Profile")).size(t.font.label).color(t.text.muted));
+        let active = c.session.document().active;
+        let name = c.session.document().active_profile().name.clone();
+        let response = widgets::button_with_icon(ui, Icon::Layers, &name, Variant::Secondary).on_hover_text(tr("Switch profile"));
+        let profiles: Vec<(u64, String, usize)> =
+            c.session.document().profiles.iter().map(|profile| (profile.id.0, profile.name.clone(), profile.rules.len())).collect();
+        let ctx = ui.ctx().clone();
+        let mut chosen = None;
+        egui::Popup::menu(&response).show(|ui| {
+            for (id, name, rules) in &profiles {
+                let label = trf("{name}  ({n})", &[("name", name), ("n", rules)]);
+                if ui.add(egui::Button::new(label).selected(*id == active.0)).clicked() {
+                    chosen = Some(Ok(*id));
+                }
+            }
+            ui.separator();
+            for id in [commands::PROFILE_ADD, commands::PROFILE_DUPLICATE, menus::PROFILE_RENAME, commands::PROFILE_REMOVE] {
+                if ui.add_enabled(menus::enabled(self, c, id), egui::Button::new(tr(menus::label(id)))).clicked() {
+                    chosen = Some(Err(id));
+                }
+            }
+        });
+        match chosen {
+            Some(Ok(id)) => {
+                c.run(commands::PROFILE_ACTIVATE, json!({ "id": id }));
+            }
+            Some(Err(id)) => menus::invoke(self, c, &ctx, id),
+            None => {}
+        }
+    }
+
+    pub fn toast(&mut self, ctx: &egui::Context, message: impl Into<String>, error: bool) {
+        let now = ctx.input(|input| input.time);
+        let message = message.into();
+        self.toasts.retain(|toast| toast.message != message);
+        self.toasts.push(Toast { message, error, expires_at: now + TOAST_SECONDS });
+    }
+
+    fn show_toasts(&mut self, ctx: &egui::Context, t: &Tokens) {
+        let now = ctx.input(|input| input.time);
+        self.toasts.retain(|toast| toast.expires_at > now);
+        if self.toasts.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        egui::Area::new(egui::Id::unique("toasts")).order(egui::Order::Foreground).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -TOAST_OFFSET)).show(
+            ctx,
+            |ui| {
+                for toast in &self.toasts {
+                    let tone = if toast.error { &t.status.bad } else { &t.status.good };
+                    let frame = Frame::new()
+                        .fill(tone.bg)
+                        .stroke(Stroke::new(1.0, tone.border))
+                        .corner_radius(egui::CornerRadius::same(t.radius.surface))
+                        .inner_margin(Margin::symmetric(t.space.section as i8, t.space.item as i8));
+                    frame.show(ui, |ui| {
+                        ui.set_max_width(t.size.dialog_width);
+                        ui.label(RichText::new(&toast.message).color(tone.fg));
+                    });
+                }
+            },
+        );
+    }
+}
+
+/// A thin vertical rule between groups of a bar.
+fn separator(ui: &mut Ui, t: &Tokens) {
+    let (rect, _) = ui.allocate_exact_size(vec2(t.space.item, t.size.control_sm), Sense::hover());
+    ui.painter().vline(rect.center().x, rect.y_range(), t.hairline());
+}
+
+/// What the banner offers to do.
+#[derive(Clone, Copy)]
+enum Attention {
+    InstallDriver,
+    Retry,
+    ShowFirewall,
+}
+
+/// A banner: how it is coloured, what it says, and the button it offers (label, action).
+type Notice = (Tone, String, Option<(&'static str, Attention)>);
+
+/// The one thing the user most needs to know right now, if anything.
+fn attention(c: &Controller) -> Option<Notice> {
+    let status = &c.live.status;
+    match &status.driver {
+        DriverState::NeedsElevation => {
+            return Some((
+                Tone::Warn,
+                tr("GooseSplit is not running as administrator, so it cannot control the driver. Restart it as administrator.").to_owned(),
+                None,
+            ));
+        }
+        DriverState::NotInstalled => {
+            let text = tr("The split tunnel driver is not installed yet. Without it no app can go around the VPN.");
+            return Some((Tone::Info, text.to_owned(), Some(("Install driver", Attention::InstallDriver))));
+        }
+        DriverState::Conflict(owner) => {
+            let text = trf("{owner} has the split tunnel driver loaded. Close or uninstall it to use GooseSplit.", &[("owner", owner)]);
+            return Some((Tone::Bad, text, Some(("Try again", Attention::Retry))));
+        }
+        DriverState::Failed(why) => return Some((Tone::Bad, why.clone(), Some(("Try again", Attention::Retry)))),
+        DriverState::Unknown | DriverState::Ready | DriverState::Engaged => {}
+    }
+    if status.driver == DriverState::Unknown {
+        return None;
+    }
+    if status.tunnel.is_none() {
+        return Some((Tone::Info, tr("No VPN connection found. The rules take effect as soon as the VPN connects.").to_owned(), None));
+    }
+    if status.internet.is_none() {
+        return Some((Tone::Warn, tr("No direct connection found beside the VPN, so there is nowhere to send excluded apps.").to_owned(), None));
+    }
+    if let Loadable::Ready(firewall) = &c.live.firewall {
+        let blocked = firewall.blocked().len();
+        if blocked > 0 && c.enabled() {
+            let text = trf("Windows Firewall blocks {n} excluded program(s) on the direct connection.", &[("n", &blocked)]);
+            return Some((Tone::Warn, text, Some(("Show", Attention::ShowFirewall))));
+        }
+    }
+    None
+}
+
+fn status_bar(c: &Controller, ui: &mut Ui, t: &Tokens) {
+    let rect = ui.max_rect();
+    ui.painter().hline(rect.x_range(), rect.top() + 0.5, t.hairline());
+    let status = &c.live.status;
+    let adapter = |adapter: &Option<goosesplit_splitdrv::Adapter>| match adapter {
+        Some(adapter) => match adapter.ipv4 {
+            Some(ip) => format!("{}  {ip}", adapter.name),
+            None => adapter.name.clone(),
+        },
+        None => tr("none").to_owned(),
+    };
+    ui.horizontal_centered(|ui| {
+        ui.add_space(t.space.pad_panel);
+        let caption = |text: String| RichText::new(text).size(t.font.caption).color(t.text.faint);
+        ui.label(caption(trf("VPN: {adapter}", &[("adapter", &adapter(&status.tunnel))])));
+        separator(ui, t);
+        ui.label(caption(trf("Direct: {adapter}", &[("adapter", &adapter(&status.internet))])));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(t.space.pad_panel);
+            let (tone, text) = driver_summary(c);
+            widgets::status_dot(ui, tone, &text);
+        });
+    });
+}
+
+/// The driver's state in a few words, for the status bar and the settings.
+pub fn driver_summary(c: &Controller) -> (Option<Tone>, String) {
+    let status = &c.live.status;
+    match &status.driver {
+        DriverState::Unknown => (None, tr("Checking the driver…").to_owned()),
+        DriverState::NeedsElevation => (Some(Tone::Warn), tr("Needs administrator rights").to_owned()),
+        DriverState::NotInstalled => (Some(Tone::Warn), tr("Driver not installed").to_owned()),
+        DriverState::Conflict(_) => (Some(Tone::Bad), tr("Driver in use by another program").to_owned()),
+        DriverState::Failed(_) => (Some(Tone::Bad), tr("Driver error").to_owned()),
+        DriverState::Ready | DriverState::Engaged if !c.enabled() => (None, tr("Split tunneling is off").to_owned()),
+        // The driver may be engaged for the connection test's helper alone.
+        DriverState::Engaged if c.session.document().effective_rules().is_empty() => (None, tr("Ready, no rules to apply").to_owned()),
+        DriverState::Ready => (None, tr("Ready, nothing to exclude").to_owned()),
+        DriverState::Engaged => (Some(Tone::Good), trf("Active: {n} process(es) go around the VPN", &[("n", &status.excluded.len())])),
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.step(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, STORAGE_KEY, &self.ui);
+    }
+
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+}

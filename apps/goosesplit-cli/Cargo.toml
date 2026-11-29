@@ -1,0 +1,19 @@
+[package]
+name = "goosesplit-cli"
+description = "GooseSplit without a window: edit the configuration, manage the driver and run the split tunnel from scripts."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+goosesplit-core.workspace = true
+goosesplit-engine.workspace = true
+goosesplit-splitdrv.workspace = true
+clap = { version = "4", features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true

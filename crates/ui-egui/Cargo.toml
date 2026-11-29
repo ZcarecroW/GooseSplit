@@ -1,0 +1,37 @@
+[package]
+name = "goosesplit-ui-egui"
+description = "GooseSplit's egui shell: theme tokens, window chrome, panels and the app state."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+autotests = false
+
+[lints]
+workspace = true
+
+[dependencies]
+goosesplit-core.workspace = true
+goosesplit-engine.workspace = true
+goosesplit-splitdrv.workspace = true
+goosesplit-winsys.workspace = true
+resvg.workspace = true
+chrono.workspace = true
+egui.workspace = true
+eframe.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# `wgpu`, `snapshot` and `eframe` are for tests/snapshot.rs, which renders the window offscreen.
+egui_kittest = { workspace = true, features = ["wgpu", "snapshot", "eframe"] }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[[test]]
+name = "snapshot"
+path = "tests/snapshot.rs"

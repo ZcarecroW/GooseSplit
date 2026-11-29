@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  GooseSplit's installer (WiX Toolset v5).
+
+    wix build goosesplit.wxs -arch x64 -d Version=0.1.0 -d Stage=<folder with the staged files> -o goosesplit.msi
+
+  Per machine, into Program Files\GooseSplit. The app needs administrator rights anyway, and a
+  kernel driver must not be registered from a folder a normal user can write to.
+
+  The installer does not install the driver: the app offers that on first start, after checking
+  the file. Uninstalling closes the app in an orderly way and removes the driver and the
+  autostart task; an upgrade only closes the app and keeps both.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="GooseSplit" Manufacturer="GooseSplit contributors" Version="$(var.Version)"
+           UpgradeCode="6C0F4E0B-7B63-4E53-9B3C-2A8E5E6B1D47" Scope="perMachine" Compressed="yes" InstallerVersion="500">
+    <SummaryInformation Description="Split tunneling for Windows: chosen apps go around the VPN. Unofficial; not affiliated with GOOSE B.V." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of GooseSplit is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AppIcon" SourceFile="$(var.Stage)\goosesplit.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/ZcarecroW/GooseSplit" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="GooseSplit">
+        <Directory Id="DriverFolder" Name="driver" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <ComponentGroup Id="Programs" Directory="INSTALLFOLDER">
+      <Component Id="App">
+        <File Id="AppExe" Source="$(var.Stage)\goosesplit.exe" KeyPath="yes">
+          <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="GooseSplit" Description="Let chosen apps go around the VPN" Advertise="yes" Icon="AppIcon" WorkingDirectory="INSTALLFOLDER" />
+        </File>
+      </Component>
+      <Component Id="Cli">
+        <File Id="CliExe" Source="$(var.Stage)\goosesplit-cli.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="Probe">
+        <File Id="ProbeExe" Source="$(var.Stage)\goosesplit-probe.exe" KeyPath="yes" />
+      </Component>
+      <!-- One component per file: a file directly in a group gets a component of its own. -->
+      <File Id="Readme" Source="$(var.Stage)\README.md" />
+      <File Id="License" Source="$(var.Stage)\LICENSE" />
+      <File Id="Attribution" Source="$(var.Stage)\ATTRIBUTION.md" />
+    </ComponentGroup>
+
+    <ComponentGroup Id="Driver" Directory="DriverFolder">
+      <File Id="DriverSys" Source="$(var.Stage)\driver\mullvad-split-tunnel.sys" />
+      <File Id="DriverCat" Source="$(var.Stage)\driver\mullvad-split-tunnel.cat" />
+      <File Id="DriverInf" Source="$(var.Stage)\driver\mullvad-split-tunnel.inf" />
+      <File Id="DriverReadme" Source="$(var.Stage)\driver\README.md" Name="README.md" />
+      <File Id="DriverGpl" Source="$(var.Stage)\driver\LICENSE-GPL.md" />
+      <File Id="DriverMpl" Source="$(var.Stage)\driver\LICENSE-MPL.txt" />
+    </ComponentGroup>
+
+    <Feature Id="Main" Title="GooseSplit" Level="1">
+      <ComponentGroupRef Id="Programs" />
+      <ComponentGroupRef Id="Driver" />
+    </Feature>
+
+    <!--
+      Before the files go: ask the running app to close (it resets the driver and waits until it
+      is gone). On a real uninstall, also remove the driver and the autostart task. The actions
+      run with the installer's rights, after the files are still in place, and never fail the
+      removal: an app that is not running or a driver that is not installed is fine.
+    -->
+    <CustomAction Id="CloseApp" Directory="INSTALLFOLDER" ExeCommand="&quot;[INSTALLFOLDER]goosesplit.exe&quot; --quit" Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RemoveDriver" Directory="INSTALLFOLDER" ExeCommand="&quot;[INSTALLFOLDER]goosesplit-cli.exe&quot; driver remove" Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RemoveAutostart" Directory="INSTALLFOLDER" ExeCommand="&quot;[System64Folder]schtasks.exe&quot; /Delete /TN GooseSplit /F" Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="CloseApp" After="InstallInitialize" Condition="Installed" />
+      <Custom Action="RemoveDriver" After="CloseApp" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveAutostart" After="RemoveDriver" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

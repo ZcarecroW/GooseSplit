@@ -1,0 +1,335 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![forbid(unsafe_code)]
+
+//! GooseSplit's desktop binary: arguments, logging, the window, the notification-area icon and
+//! the platform services. Everything else lives in the crates so the CLI and the tests share it.
+
+use std::cell::RefCell;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use goosesplit_ui_egui::{APP_ID, APP_NAME, App, Backend, Controller, FILE_EXTENSION, Services, icons, window};
+use goosesplit_winsys::window::{SingleInstance, Window, error_box};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+const DEFAULT_SIZE: [f32; 2] = [1180.0, 720.0];
+const MIN_SIZE: [f32; 2] = [720.0, 480.0];
+const USAGE: &str = "Usage: goosesplit [--minimized] [--quit] [--version]";
+/// The name of the signal that asks the running app to quit.
+const QUIT_SIGNAL: &str = r"Global\dev.zcarecrow.goosesplit.quit";
+/// The name that marks the one running instance. Like the quit signal it is machine-wide: the
+/// driver takes orders from one program on the whole machine, and an installer running as the
+/// system account must be able to reach the app in the user's session.
+const INSTANCE: &str = r"Global\dev.zcarecrow.goosesplit";
+/// How long `--quit` waits for the running app to be gone.
+const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// The log file is started afresh when it has grown past this.
+const MAX_LOG_BYTES: u64 = 1024 * 1024;
+/// How often the controller is looked after while the window is hidden and draws no frames.
+const HIDDEN_TICK: std::time::Duration = std::time::Duration::from_secs(3);
+/// Side of the window and notification-area icon images, in pixels.
+const ICON_PIXELS: u32 = 64;
+const MENU_OPEN: &str = "open";
+const MENU_TOGGLE: &str = "toggle";
+const MENU_QUIT: &str = "quit";
+
+fn main() -> ExitCode {
+    let mut minimized = false;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--minimized" => minimized = true,
+            // Asks the running app to close in an orderly way (it resets the driver first) and
+            // waits until it is gone. For installers and scripts.
+            "--quit" => return quit_running(),
+            // `--version` answers without opening a window, so installers and scripts can ask.
+            "--version" | "-V" => {
+                println!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("error: unknown option {other}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    // One instance: the driver takes orders from one program at a time. A second start brings
+    // the first one's window back instead.
+    let Some(_instance) = SingleInstance::claim(INSTANCE) else {
+        if let Some(window) = Window::find(APP_NAME) {
+            window.show();
+        }
+        return ExitCode::SUCCESS;
+    };
+
+    init_logging();
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!("internal error: {info}");
+        previous(info);
+    }));
+
+    let hwnd = Arc::new(AtomicIsize::new(0));
+    let quit = Arc::new(AtomicBool::new(false));
+    let repaint: Arc<Mutex<Option<egui::Context>>> = Arc::default();
+    {
+        let (quit, hwnd, repaint) = (quit.clone(), hwnd.clone(), repaint.clone());
+        goosesplit_winsys::window::on_signal(QUIT_SIGNAL, move || {
+            quit.store(true, Ordering::Relaxed);
+            // The window notices the flag in its next frame; a hidden window draws none, so show it.
+            if let Some(window) = window_of(&hwnd) {
+                window.show();
+            }
+            if let Ok(ctx) = repaint.lock()
+                && let Some(ctx) = ctx.as_ref()
+            {
+                ctx.request_repaint();
+            }
+        });
+    }
+    // Filled when the window is created; kept here so the icon leaves the notification area
+    // when the app exits, and so the controller can be shut down after the window is gone.
+    let tray: Rc<RefCell<Option<Tray>>> = Rc::default();
+    let controller: Rc<RefCell<Option<Arc<Mutex<Controller>>>>> = Rc::default();
+
+    let icon = icons::app_icon_rgba(ICON_PIXELS).map(|rgba| egui::IconData { rgba, width: ICON_PIXELS, height: ICON_PIXELS });
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(APP_NAME)
+        .with_app_id(APP_ID)
+        .with_inner_size(DEFAULT_SIZE)
+        .with_min_inner_size(MIN_SIZE)
+        .with_visible(!minimized);
+    if let Some(icon) = icon {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions { viewport: window::chromeless(viewport), persist_window: true, ..Default::default() };
+    let (tray_slot, controller_slot, creator_hwnd, creator_quit) = (tray.clone(), controller.clone(), hwnd.clone(), quit.clone());
+    let result = eframe::run_native(
+        APP_ID,
+        options,
+        Box::new(move |cc| {
+            // To ship Inter: `Some(include_bytes!("../../../assets/fonts/Inter-Regular.ttf"))` and SemiBold.
+            goosesplit_ui_egui::theme::install_fonts(&cc.egui_ctx, None, None);
+            if let Some(handle) = native_window(cc) {
+                creator_hwnd.store(handle, Ordering::Relaxed);
+            }
+            if let Ok(mut slot) = repaint.lock() {
+                *slot = Some(cc.egui_ctx.clone());
+            }
+            let wake = cc.egui_ctx.clone();
+            let backend = Backend::start(move || wake.request_repaint());
+            let config = goosesplit_engine::config_file(std::env::var_os("APPDATA").map(PathBuf::from));
+            let shared = Arc::new(Mutex::new(Controller::open(config, backend)));
+            *controller_slot.borrow_mut() = Some(shared.clone());
+            tick_while_hidden(shared.clone(), creator_hwnd.clone());
+            let made = Tray::new(&shared, &creator_hwnd, &creator_quit, &cc.egui_ctx);
+            let mut services = services(&creator_hwnd, &creator_quit, made.is_some());
+            if let Some(tray) = &made {
+                let check = tray.toggle.clone();
+                services.enabled_changed = Some(Box::new(move |enabled| check.set_checked(enabled)));
+            }
+            *tray_slot.borrow_mut() = made;
+            let mut app = App::new(cc, shared, services);
+            app.start_hidden = minimized;
+            Ok(Box::new(app))
+        }),
+    );
+    drop(tray.borrow_mut().take());
+    // The window is gone; let go of the driver before the process ends.
+    if let Some(controller) = controller.borrow_mut().take() {
+        controller.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).shutdown();
+    }
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            log::error!("the window could not be opened: {error}");
+            error_box(APP_NAME, &format!("GooseSplit could not open its window.\n\n{error}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--quit`: asks the running instance to close and waits until it has.
+fn quit_running() -> ExitCode {
+    if !goosesplit_winsys::window::send_signal(QUIT_SIGNAL) {
+        // Nothing is running: that is what was asked for.
+        return ExitCode::SUCCESS;
+    }
+    let started = std::time::Instant::now();
+    while started.elapsed() < QUIT_WAIT {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if SingleInstance::claim(INSTANCE).is_some() {
+            return ExitCode::SUCCESS;
+        }
+    }
+    eprintln!("error: GooseSplit did not close in time");
+    ExitCode::FAILURE
+}
+
+/// A hidden window draws no frames, and the controller's upkeep (a configuration changed by the
+/// CLI, answers from the worker) happens once per frame. While the window is hidden this thread
+/// does it instead. It ends with the process.
+fn tick_while_hidden(controller: Arc<Mutex<Controller>>, hwnd: Arc<AtomicIsize>) {
+    let spawned = std::thread::Builder::new().name("goosesplit-hidden-tick".to_owned()).spawn(move || {
+        loop {
+            std::thread::sleep(HIDDEN_TICK);
+            if window_of(&hwnd).is_some_and(|window| !window.is_visible())
+                && let Ok(mut controller) = controller.try_lock()
+            {
+                controller.tick();
+            }
+        }
+    });
+    if let Err(error) = spawned {
+        log::warn!("no upkeep while the window is hidden: {error}");
+    }
+}
+
+/// The window's native handle.
+fn native_window(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+fn window_of(hwnd: &AtomicIsize) -> Option<Window> {
+    Some(hwnd.load(Ordering::Relaxed)).filter(|handle| *handle != 0).map(Window)
+}
+
+fn services(hwnd: &Arc<AtomicIsize>, quit: &Arc<AtomicBool>, has_tray: bool) -> Services {
+    let pick = |name: &'static str, extensions: &'static [&'static str]| rfd::FileDialog::new().add_filter(name, extensions);
+    let hide_hwnd = hwnd.clone();
+    Services {
+        pick_program: Some(Box::new(move || pick("Programs", &["exe"]).set_title("Choose a program that goes around the VPN").pick_file())),
+        pick_folder: Some(Box::new(|| rfd::FileDialog::new().set_title("Choose a folder whose programs go around the VPN").pick_folder())),
+        pick_import: Some(Box::new(move || pick("GooseSplit configuration", &[FILE_EXTENSION]).pick_file())),
+        pick_export: Some(Box::new(move |suggested| pick("GooseSplit configuration", &[FILE_EXTENSION]).set_file_name(suggested).save_file())),
+        open_url: Some(Box::new(|url| {
+            // The default browser, through Explorer, so the page opens with the user's own rights.
+            if let Err(error) = std::process::Command::new("explorer.exe").arg(url).spawn() {
+                log::warn!("could not open {url}: {error}");
+            }
+        })),
+        // Without a notification-area icon a hidden window could never come back: then closing quits.
+        hide: has_tray.then(|| -> Box<dyn Fn()> {
+            Box::new(move || {
+                if let Some(window) = window_of(&hide_hwnd) {
+                    window.hide();
+                }
+            })
+        }),
+        quit_requested: Some(quit.clone()),
+        enabled_changed: None,
+    }
+}
+
+/// The icon in the notification area. Its menu works while the window is hidden, when no frame
+/// is drawn: the handlers act on the controller and on the native window directly.
+struct Tray {
+    _icon: TrayIcon,
+    /// The menu's "Split tunneling" item, whose check mark follows the main switch.
+    toggle: CheckMenuItem,
+}
+
+impl Tray {
+    fn new(controller: &Arc<Mutex<Controller>>, hwnd: &Arc<AtomicIsize>, quit: &Arc<AtomicBool>, ctx: &egui::Context) -> Option<Self> {
+        let enabled = controller.lock().map(|controller| controller.enabled()).unwrap_or(true);
+        let open = MenuItem::with_id(MenuId::new(MENU_OPEN), "Open GooseSplit", true, None);
+        let toggle = CheckMenuItem::with_id(MenuId::new(MENU_TOGGLE), "Split tunneling", true, enabled, None);
+        let quit_item = MenuItem::with_id(MenuId::new(MENU_QUIT), "Quit", true, None);
+        let menu = Menu::new();
+        menu.append_items(&[&open, &toggle, &PredefinedMenuItem::separator(), &quit_item]).ok()?;
+        let image = tray_icon::Icon::from_rgba(icons::app_icon_rgba(ICON_PIXELS)?, ICON_PIXELS, ICON_PIXELS).ok()?;
+        let icon = TrayIconBuilder::new().with_menu(Box::new(menu)).with_menu_on_left_click(false).with_tooltip(APP_NAME).with_icon(image).build();
+        let icon = match icon {
+            Ok(icon) => icon,
+            Err(error) => {
+                log::warn!("no notification-area icon: {error}");
+                return None;
+            }
+        };
+
+        let show = {
+            let (hwnd, ctx) = (hwnd.clone(), ctx.clone());
+            move || {
+                if let Some(window) = window_of(&hwnd) {
+                    window.show();
+                }
+                ctx.request_repaint();
+            }
+        };
+        let (menu_show, menu_controller, menu_quit, menu_ctx) = (show.clone(), controller.clone(), quit.clone(), ctx.clone());
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| match event.id.0.as_str() {
+            MENU_OPEN => menu_show(),
+            MENU_TOGGLE => {
+                // Busy only while a file dialog is open; then the click is dropped.
+                if let Ok(mut controller) = menu_controller.try_lock() {
+                    controller.toggle_enabled();
+                }
+                menu_ctx.request_repaint();
+            }
+            MENU_QUIT => {
+                // The window notices the flag in its next frame; a hidden window draws none, so show it.
+                menu_quit.store(true, Ordering::Relaxed);
+                menu_show();
+            }
+            _ => {}
+        })));
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show();
+            }
+        }));
+        Some(Self { _icon: icon, toggle })
+    }
+}
+
+/// Logs to `%LOCALAPPDATA%\GooseSplit\goosesplit.log`: a release build has no console.
+fn init_logging() {
+    struct FileLog(Mutex<Option<std::fs::File>>);
+    impl log::Log for FileLog {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Info
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if !self.enabled(record.metadata()) || !(record.target().starts_with("goosesplit") || record.level() <= log::Level::Warn) {
+                return;
+            }
+            let line = format!(
+                "{:?} {:<5} {}\n",
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
+                record.level(),
+                record.args()
+            );
+            if cfg!(debug_assertions) {
+                eprint!("{line}");
+            }
+            if let Ok(mut file) = self.0.lock()
+                && let Some(file) = file.as_mut()
+            {
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+        fn flush(&self) {}
+    }
+    let file = std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join(APP_NAME)).and_then(|folder| {
+        std::fs::create_dir_all(&folder).ok()?;
+        let path = folder.join("goosesplit.log");
+        let grown = std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > MAX_LOG_BYTES);
+        std::fs::OpenOptions::new().create(true).append(!grown).write(true).truncate(grown).open(path).ok()
+    });
+    if log::set_boxed_logger(Box::new(FileLog(Mutex::new(file)))).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+    }
+}

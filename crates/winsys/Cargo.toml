@@ -1,0 +1,51 @@
+[package]
+name = "goosesplit-winsys"
+description = "GooseSplit's read-only views of Windows: running apps, Store apps, icons, connections, firewall rules, autostart."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+autotests = false
+
+# Not the workspace lints: this crate calls Win32, COM and WinRT, so it needs `unsafe`.
+# Every unsafe block carries a SAFETY comment.
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+wildcard_imports = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+goosesplit-core.workspace = true
+log.workspace = true
+socket2.workspace = true
+windows = { workspace = true, features = [
+    "ApplicationModel",
+    "Foundation_Collections",
+    "Management_Deployment",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Networking_NetworkListManager",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Environment",
+    "Win32_System_Ole",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[[test]]
+name = "it"
+path = "tests/it.rs"

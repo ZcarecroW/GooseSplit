@@ -1,0 +1,122 @@
+//! The shell's one integration binary: the app driven headlessly through its accessibility tree,
+//! the way a user (or a screen reader) reaches it. No driver and no file is touched: the
+//! controller is headless.
+
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
+use goosesplit_engine::commands;
+use goosesplit_splitdrv::{DriverState, Status};
+use goosesplit_ui_egui::dialogs::Dialog;
+use goosesplit_ui_egui::{App, UiState};
+use serde_json::json;
+
+fn harness() -> Harness<'static, App> {
+    let app = App::headless(UiState::default());
+    // The same setup the desktop binary does before the first frame: the font families the theme names.
+    let mut harness = Harness::builder()
+        .with_context_setup(|ctx| goosesplit_ui_egui::theme::install_fonts(ctx, None, None))
+        .with_size(egui::vec2(1180.0, 720.0))
+        .build_ui_state(
+            |ui, app: &mut App| {
+                app.step(&ui.ctx().clone());
+                app.draw(ui);
+            },
+            app,
+        );
+    harness.run();
+    harness
+}
+
+fn rules(harness: &Harness<'_, App>) -> Vec<(String, bool)> {
+    let controller = App::lock(&harness.state().controller);
+    controller.session.document().active_profile().rules.iter().map(|rule| (rule.name.clone(), rule.enabled)).collect()
+}
+
+#[test]
+fn a_rule_row_pauses_and_removes_its_rule_through_the_engine_and_undo_brings_it_back() {
+    let mut harness = harness();
+    harness.state_mut().run(commands::RULE_ADD, json!({ "kind": "exe", "target": r"C:\apps\browser.exe", "name": "Browser" }));
+    harness.state_mut().run(commands::RULE_ADD, json!({ "kind": "folder", "target": r"D:\games", "name": "Games" }));
+    harness.run();
+
+    // The row's switch pauses only its own rule.
+    harness.get_by_label("Pause Games").click();
+    harness.run();
+    assert_eq!(rules(&harness), [("Browser".to_owned(), true), ("Games".to_owned(), false)]);
+    // The switch now offers the opposite.
+    harness.get_by_label("Resume Games");
+
+    // A row shows its remove button once it is selected (or pointed at).
+    harness.get_by_label("Browser").click();
+    harness.run();
+    harness.get_by_label("Remove Browser").click();
+    harness.run();
+    assert_eq!(rules(&harness), [("Games".to_owned(), false)]);
+    harness.state_mut().run(commands::UNDO, serde_json::Value::Null);
+    harness.run();
+    assert_eq!(rules(&harness).len(), 2);
+}
+
+#[test]
+fn the_main_switch_turns_every_rule_off_without_changing_the_rules() {
+    let mut harness = harness();
+    harness.state_mut().run(commands::RULE_ADD, json!({ "kind": "exe", "target": r"C:\apps\browser.exe" }));
+    harness.run();
+    let effective = |harness: &Harness<'_, App>| App::lock(&harness.state().controller).session.document().effective_rules().len();
+    assert_eq!(effective(&harness), 1);
+    harness.get(egui_kittest::kittest::By::new().role(egui::accesskit::Role::Switch).label("Split tunneling")).click();
+    harness.run();
+    assert_eq!(effective(&harness), 0);
+    assert_eq!(rules(&harness).len(), 1);
+}
+
+#[test]
+fn an_empty_profile_offers_to_add_a_running_app_and_the_dialog_adds_the_picked_one() {
+    let mut harness = harness();
+    harness.get_by_label("Add a running app…").click();
+    harness.run();
+    assert!(matches!(harness.state().dialog, Some(Dialog::AddRunning { .. })));
+    // The list arrives from the backend later; here it is put in place by hand.
+    {
+        let mut controller = App::lock(&harness.state().controller);
+        controller.live.running_apps = goosesplit_ui_egui::backend::Loadable::Ready(vec![goosesplit_winsys::apps::RunningApp {
+            pid: 7,
+            exe: r"C:\apps\player.exe".into(),
+            name: "Player".to_owned(),
+            window_title: Some("Player".to_owned()),
+            has_window: true,
+            instances: 1,
+        }]);
+    }
+    harness.run();
+    harness.get_by_label("Player").click();
+    harness.run();
+    harness.get_by_label("Add").click();
+    harness.run();
+    assert!(harness.state().dialog.is_none());
+    assert_eq!(rules(&harness), [("Player".to_owned(), true)]);
+}
+
+#[test]
+fn a_missing_driver_is_announced_with_the_way_to_fix_it() {
+    let mut harness = harness();
+    App::lock(&harness.state().controller).live.status = Status { elevated: true, driver: DriverState::NotInstalled, ..Status::default() };
+    harness.run();
+    harness.get_by_label("Install driver");
+    // With the driver ready and no VPN there is nothing to fix, only something to know.
+    App::lock(&harness.state().controller).live.status = Status { elevated: true, driver: DriverState::Ready, ..Status::default() };
+    harness.run();
+    assert!(harness.query_by_label("Install driver").is_none());
+    harness.get_by_label_contains("No VPN connection found");
+}
+
+#[test]
+fn caption_buttons_are_named_for_assistive_technology() {
+    if !goosesplit_ui_egui::window::draws_caption_buttons() {
+        return;
+    }
+    let harness = harness();
+    for label in ["Minimize", "Maximize", "Close"] {
+        harness.get_by_label(label);
+    }
+}

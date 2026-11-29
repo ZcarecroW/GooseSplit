@@ -1,0 +1,30 @@
+[package]
+name = "goosesplit"
+description = "GooseSplit, the desktop app."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+goosesplit-engine.workspace = true
+goosesplit-ui-egui.workspace = true
+goosesplit-winsys.workspace = true
+egui.workspace = true
+eframe.workspace = true
+log.workspace = true
+# Native file pickers. They block the event loop while open; the app's work goes on in its own threads.
+rfd = "0.17"
+# The icon in the notification area and its menu.
+tray-icon = "0.27"
+# The window's native handle, to show the window again from the notification area.
+raw-window-handle = "0.6"
+
+[build-dependencies]
+# The exe's icon, version info and the manifest that asks for administrator rights.
+winresource = "0.1"

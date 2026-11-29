@@ -1,0 +1,37 @@
+[package]
+name = "goosesplit-splitdrv"
+description = "GooseSplit's Windows agent for the Mullvad split tunnel driver: install, configure, watch the network."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Not the workspace lints: this crate talks to Win32 and a kernel driver, so it needs `unsafe`.
+# Every unsafe block carries a SAFETY comment.
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+wildcard_imports = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+log.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Services",
+    "Win32_System_Rpc",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+] }

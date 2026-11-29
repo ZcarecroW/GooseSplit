@@ -1,0 +1,66 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.95"
+publish = false
+
+[workspace.dependencies]
+# internal: one crate per layer, lower layers never depend on higher ones (docs/architecture.md)
+goosesplit-core = { path = "crates/core" }
+goosesplit-engine = { path = "crates/engine" }
+goosesplit-ui-egui = { path = "crates/ui-egui" }
+# Windows-only crates. They sit beside the engine (layer 1): no UI, and the engine never needs them.
+goosesplit-splitdrv = { path = "crates/splitdrv" }
+goosesplit-winsys = { path = "crates/winsys" }
+
+# foundation
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "2"
+
+# Local time of day for the log view.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+# windows (one version for the whole workspace; each crate names the API families it uses)
+windows = "0.62"
+# Bind a socket to a chosen local address before connecting (the connection test).
+socket2 = "0.6"
+# Check the bundled driver file against its pinned hash before it is installed.
+sha2 = "0.11"
+
+# ui (one egui version for the whole workspace)
+egui = "0.37"
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "accesskit", "wayland", "x11", "persistence"] }
+egui_kittest = "0.37"
+# Rasterises the interface icons (SVG) into textures.
+resvg = { version = "0.50", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+wildcard_imports = "deny"
+
+# Dependencies optimised even in dev builds: an unoptimised egui is too slow to judge the UI by.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+debug = 0
+strip = true

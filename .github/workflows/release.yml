@@ -1,0 +1,43 @@
+name: release
+
+# Builds the portable zip and the MSI and puts them into a DRAFT release for the tag.
+# A person looks at the draft and publishes it. Nothing is signed.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The tag to build and attach the artifacts to, for example v0.1.0. It must exist."
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Update Rust
+        run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+      - name: Gate
+        run: cargo xtask ci
+      - name: Install the WiX Toolset
+        run: dotnet tool install --global wix --version 5.0.2
+      - name: Package
+        shell: pwsh
+        run: packaging\windows\package.ps1
+      - name: Create or update the draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          $files = Get-ChildItem dist -File | ForEach-Object FullName
+          gh release view $env:TAG 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG --draft --title $env:TAG --notes "Unsigned build. Windows SmartScreen warns on first start. See README.md." @files
+          } else {
+            gh release upload $env:TAG --clobber @files
+          }
