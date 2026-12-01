@@ -528,7 +528,8 @@ impl Worker {
         wanted.dedup();
         if wanted != self.applied_paths {
             device.set_config(&wanted).map_err(|error| format!("The driver refused the list of programs: {error}"))?;
-            self.shared.log(LogLevel::Info, format!("{} program(s) set to go around the VPN.", wanted.len()));
+            let programs = if wanted.len() == 1 { "program" } else { "programs" };
+            self.shared.log(LogLevel::Info, format!("{} {programs} set to go around the VPN.", wanted.len()));
             self.applied_paths = wanted;
         }
         let configured = self.applied_paths.len();

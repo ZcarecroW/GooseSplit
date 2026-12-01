@@ -38,7 +38,7 @@ Java and .NET programs (JDownloader, Minecraft launchers and many others) open o
 
 Download from the [releases page](https://github.com/ZcarecroW/GooseSplit/releases):
 
-- **`goosesplit-<version>-windows-x64.msi`**: installs to `Program Files\GooseSplit` with a Start menu entry.
+- **`goosesplit-<version>-windows-x64.msi`**: installs to `Program Files\GooseSplit` with a Start menu entry. Its one page offers a desktop shortcut: ticked on a first install, kept as it was on an upgrade. For a silent install, `msiexec /i <msi> /qn DESKTOPSHORTCUT=1` (or `0`).
 - **`goosesplit-<version>-windows-x64-portable.zip`**: unpack anywhere and run `goosesplit.exe`.
 
 The files are **not code-signed**, so Windows SmartScreen warns on first start ("More info", then "Run anyway"). `SHA256SUMS.txt` in the release lists the checksums.

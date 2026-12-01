@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::app::App;
 use crate::controller::Controller;
-use crate::i18n::{tr, trf};
+use crate::i18n::{tr, trf, trn};
 use crate::icons::{self, AppIcon, Icon};
 use crate::menus;
 use crate::theme::{self, Tokens};
@@ -98,8 +98,7 @@ pub fn rule_status(c: &Controller, rule: &Rule) -> (Option<Tone>, String) {
     }
     match resolved.map_or(0, |resolved| running_count(c, &resolved.exes)) {
         0 => (None, tr("Not running").to_owned()),
-        1 => (Some(Tone::Good), tr("Active: 1 process").to_owned()),
-        n => (Some(Tone::Good), trf("Active: {n} processes", &[("n", &n)])),
+        n => (Some(Tone::Good), trn("Active: {n} process", "Active: {n} processes", n)),
     }
 }
 

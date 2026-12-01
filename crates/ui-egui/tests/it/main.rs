@@ -183,3 +183,34 @@ fn like_windows_follows_windows_while_the_app_runs_and_the_title_bar_steps_throu
     harness.run();
     assert_eq!(mode(&harness), Mode::Light);
 }
+
+#[test]
+fn a_rename_is_kept_when_the_field_is_left_by_switching_tabs_and_a_later_escape_leaves_it_alone() {
+    use egui_kittest::kittest::By;
+    // Found by review: the typing run ended only on `lost_focus`, which a field that is no
+    // longer drawn never reports. The run stayed open: nothing was saved, and the next Escape
+    // anywhere took the new name back.
+    let mut harness = harness();
+    let id =
+        harness.state_mut().run(commands::RULE_ADD, json!({ "kind": "exe", "target": r"C:\apps\browser.exe", "name": "Browser" })).unwrap()["id"]
+            .clone();
+    harness.state_mut().run(commands::RULE_SELECT, json!({ "id": id }));
+    harness.run();
+    let field = By::new().role(egui::accesskit::Role::TextInput).label("Name");
+    harness.get(field.clone()).focus();
+    harness.run();
+    harness.get(field).type_text(" beta");
+    harness.run();
+    harness.get_by_label("Firewall").click();
+    harness.run();
+    harness.run();
+    let renamed = vec![("Browser beta".to_owned(), true)];
+    assert_eq!(rules(&harness), renamed);
+    assert!(App::lock(&harness.state().controller).typing.is_none(), "the typing run is still open");
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert_eq!(rules(&harness), renamed, "Escape took the rename back");
+    // One undo step takes the whole run back.
+    harness.state_mut().run(commands::UNDO, serde_json::Value::Null);
+    assert_eq!(rules(&harness), [("Browser".to_owned(), true)]);
+}

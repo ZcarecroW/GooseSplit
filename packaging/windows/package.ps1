@@ -8,6 +8,8 @@
 
   The artifacts are not code-signed. Windows SmartScreen warns about unsigned downloads; the
   release notes must say so. Install WiX with:  dotnet tool install --global wix --version 5.0.2
+  The installer's progress, error and finish pages come from WiX's UI extension, which this
+  script adds to WiX's global extension cache (from NuGet) the first time.
 #>
 param(
     # Use the release binaries that are already in target\release.
@@ -72,7 +74,13 @@ $wix = Get-Command wix -ErrorAction SilentlyContinue
 if ($wix) {
     $msi = Join-Path $dist "$name.msi"
     if (Test-Path $msi) { Remove-Item $msi -Force }
-    & $wix.Source build packaging\windows\goosesplit.wxs -arch x64 -d "Version=$version" -d "Stage=$stage" -o $msi
+    # The version of the UI extension must match WiX's own.
+    $ui = 'WixToolset.UI.wixext/5.0.2'
+    if (-not ((& $wix.Source extension list -g) -match [regex]::Escape($ui.Replace('/', ' ')))) {
+        & $wix.Source extension add -g $ui
+        if ($LASTEXITCODE -ne 0) { throw "WiX's UI extension could not be added." }
+    }
+    & $wix.Source build packaging\windows\goosesplit.wxs -arch x64 -ext $ui -d "Version=$version" -d "Stage=$stage" -o $msi
     if ($LASTEXITCODE -ne 0) { throw 'The installer build failed.' }
     Remove-Item (Join-Path $dist "$name.wixpdb") -ErrorAction SilentlyContinue
     $artifacts += $msi

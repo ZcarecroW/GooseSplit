@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use egui::{Align, Align2, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, vec2};
 use goosesplit_engine::commands;
@@ -18,7 +19,7 @@ use serde_json::{Value, json};
 use crate::backend::{Loadable, UpdateState};
 use crate::controller::Controller;
 use crate::dialogs::Dialog;
-use crate::i18n::{tr, trf};
+use crate::i18n::{tr, trf, trn};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Appearance, Density, Mode, Tokens};
 use crate::widgets::{self, Tone, Variant};
@@ -37,6 +38,80 @@ const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(2);
 const TOOLBAR_COMPACT_BELOW: f32 = 1080.0;
 /// Below this window width the dock is hidden to leave room for the rules.
 const DOCK_HIDDEN_BELOW: f32 = 760.0;
+/// The shortest time between two frame starts, about 120 a second. egui's animations (hover
+/// fades, scrolling) ask for the next frame at once and rely on vsync to wait. Where vsync does
+/// not hold on Windows (a covered window, some drivers) an egui app was measured at ~1000 frames
+/// a second, a whole core busy while the pointer rested on a button.
+const MIN_FRAME: Duration = Duration::from_micros(8_333);
+/// Set to log frame statistics every few seconds (frames, work per frame, the slowest).
+const FRAME_STATS_VARIABLE: &str = "GOOSESPLIT_FRAME_STATS";
+/// How often the frame statistics are logged.
+const FRAME_STATS_EVERY: Duration = Duration::from_secs(5);
+/// With frame statistics on, a frame whose work took longer than this is logged on its own.
+const SLOW_FRAME: Duration = Duration::from_millis(50);
+
+/// Frame pacing, and frame statistics when asked for.
+#[derive(Default)]
+struct Frames {
+    last_start: Option<Instant>,
+    /// How long [`Frames::pace`] waited last: counted in eframe's frame time, but not work.
+    waited: Duration,
+    stats: Option<FrameStats>,
+}
+
+struct FrameStats {
+    since: Instant,
+    count: u32,
+    work: Duration,
+    slowest: Duration,
+}
+
+impl Frames {
+    fn new() -> Self {
+        let stats = std::env::var_os(FRAME_STATS_VARIABLE).map(|_| FrameStats {
+            since: Instant::now(),
+            count: 0,
+            work: Duration::ZERO,
+            slowest: Duration::ZERO,
+        });
+        Self { stats, ..Self::default() }
+    }
+
+    /// Notes the previous frame's work (`cpu_usage` from eframe, in seconds).
+    fn record(&mut self, cpu_usage: Option<f32>) {
+        let Some(stats) = &mut self.stats else { return };
+        let work = Duration::from_secs_f32(cpu_usage.unwrap_or(0.0).max(0.0)).saturating_sub(self.waited);
+        stats.count += 1;
+        stats.work += work;
+        stats.slowest = stats.slowest.max(work);
+        if work > SLOW_FRAME {
+            log::info!("goosesplit: a slow frame: {} ms of work", work.as_millis());
+        }
+        if stats.since.elapsed() >= FRAME_STATS_EVERY {
+            let seconds = stats.since.elapsed().as_secs_f32();
+            let average = stats.work.as_secs_f32() * 1000.0 / stats.count.max(1) as f32;
+            log::info!(
+                "goosesplit: {} frames in {seconds:.1} s ({:.0} a second), work {average:.2} ms on average, slowest {:.2} ms",
+                stats.count,
+                stats.count as f32 / seconds,
+                stats.slowest.as_secs_f32() * 1000.0
+            );
+            *stats = FrameStats { since: Instant::now(), count: 0, work: Duration::ZERO, slowest: Duration::ZERO };
+        }
+    }
+
+    /// Waits so that frames start at most every [`MIN_FRAME`].
+    fn pace(&mut self) {
+        self.waited = match self.last_start.map(|last| last.elapsed()) {
+            Some(elapsed) if elapsed < MIN_FRAME => MIN_FRAME - elapsed,
+            _ => Duration::ZERO,
+        };
+        if !self.waited.is_zero() {
+            std::thread::sleep(self.waited);
+        }
+        self.last_start = Some(Instant::now());
+    }
+}
 
 /// The dock's tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +192,11 @@ pub struct App {
     pub(crate) connections_asked: f64,
     /// What the firewall tab's report was made for: (programs, direct adapter).
     pub(crate) firewall_for: Option<(usize, Option<u32>)>,
+    /// When the process started: the first frame logs how long the window took.
+    pub started: Option<Instant>,
+    frame_pacing: Frames,
+    /// The rule name field's text while it has focus (see `dock::rule_details`).
+    pub(crate) name_draft: Option<String>,
 }
 
 impl App {
@@ -146,6 +226,9 @@ impl App {
             told_enabled: None,
             connections_asked: f64::NEG_INFINITY,
             firewall_for: None,
+            started: None,
+            frame_pacing: Frames::new(),
+            name_draft: None,
         }
     }
 
@@ -179,6 +262,11 @@ impl App {
         // The windowing layer shows the window after its first frame whatever it was asked, so a
         // start in the notification area hides it right after that.
         self.frames = self.frames.saturating_add(1);
+        if self.frames == 1
+            && let Some(started) = self.started
+        {
+            log::info!("goosesplit: first frame {} ms after the start", started.elapsed().as_millis());
+        }
         if self.start_hidden && self.frames == FRAMES_BEFORE_HIDING {
             self.start_hidden = false;
             if let Some(hide) = &self.services.hide {
@@ -209,9 +297,14 @@ impl App {
                 tell(c.enabled());
             }
         }
-        // Escape during a typing run takes the whole run back.
-        if c.session.in_gesture() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            c.session.cancel_gesture();
+        // A typing run ends when its field loses focus, however that happened (a click elsewhere,
+        // a tab switch that stops drawing it); Escape takes the whole run back.
+        if let Some(id) = c.typing {
+            if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                c.end_typing(false);
+            } else if !ctx.memory(|memory| memory.has_focus(id)) {
+                c.end_typing(true);
+            }
         }
         if self.dialog.is_none() {
             menus::shortcuts(self, &mut c, ctx);
@@ -481,7 +574,11 @@ fn attention(c: &Controller) -> Option<Notice> {
     if let Loadable::Ready(firewall) = &c.live.firewall {
         let blocked = firewall.blocked().len();
         if blocked > 0 && c.enabled() {
-            let text = trf("Windows Firewall blocks {n} excluded program(s) on the direct connection.", &[("n", &blocked)]);
+            let text = trn(
+                "Windows Firewall blocks {n} excluded program on the direct connection.",
+                "Windows Firewall blocks {n} excluded programs on the direct connection.",
+                blocked,
+            );
             return Some((Tone::Warn, text, vec![("Show", Attention::ShowFirewall)]));
         }
     }
@@ -566,12 +663,16 @@ pub fn driver_summary(c: &Controller) -> (Option<Tone>, String) {
         // The driver may be engaged for the connection test's helper alone.
         DriverState::Engaged if c.session.document().effective_rules().is_empty() => (None, tr("Ready, no rules to apply").to_owned()),
         DriverState::Ready => (None, tr("Ready, nothing to exclude").to_owned()),
-        DriverState::Engaged => (Some(Tone::Good), trf("Active: {n} process(es) go around the VPN", &[("n", &status.excluded.len())])),
+        DriverState::Engaged => {
+            (Some(Tone::Good), trn("Active: {n} process goes around the VPN", "Active: {n} processes go around the VPN", status.excluded.len()))
+        }
     }
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.frame_pacing.record(frame.info().cpu_usage);
+        self.frame_pacing.pace();
         self.step(ctx);
     }
 

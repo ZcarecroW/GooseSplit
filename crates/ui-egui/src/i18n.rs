@@ -38,6 +38,12 @@ pub fn tr(text: &'static str) -> &'static str {
     language().table.iter().find(|(english, _)| *english == text).map_or(text, |(_, translated)| translated)
 }
 
+/// A count with the words that fit it: `trn("{n} program", "{n} programs", count)`. Both texts
+/// are keys of their own, so a language with other plural rules can still say it right.
+pub fn trn(one: &'static str, other: &'static str, n: usize) -> String {
+    trf(if n == 1 { one } else { other }, &[("n", &n)])
+}
+
 /// `tr` with `{name}` placeholders filled in: `trf("{n} items", &[("n", &count)])`.
 pub fn trf(template: &'static str, values: &[(&str, &dyn Display)]) -> String {
     let mut text = tr(template).to_owned();

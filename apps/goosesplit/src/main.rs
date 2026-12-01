@@ -40,6 +40,7 @@ const MENU_TOGGLE: &str = "toggle";
 const MENU_QUIT: &str = "quit";
 
 fn main() -> ExitCode {
+    let started = std::time::Instant::now();
     let mut minimized = false;
     let mut apply: Option<PathBuf> = None;
     let mut after_update: Option<u32> = None;
@@ -153,7 +154,7 @@ fn main() -> ExitCode {
                 *slot = Some(cc.egui_ctx.clone());
             }
             let wake = cc.egui_ctx.clone();
-            let backend = Backend::start(move || wake.request_repaint());
+            let backend = Backend::start(move |after| wake.request_repaint_after(after));
             let config = goosesplit_engine::config_file(std::env::var_os("APPDATA").map(PathBuf::from));
             let mut opened = Controller::open(config, backend);
             if let Some((notice, failed)) = after_update {
@@ -183,6 +184,7 @@ fn main() -> ExitCode {
             *tray_slot.borrow_mut() = made;
             let mut app = App::new(cc, shared, services);
             app.start_hidden = minimized;
+            app.started = Some(started);
             Ok(Box::new(app))
         }),
     );

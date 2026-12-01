@@ -46,6 +46,10 @@ pub struct Controller {
     /// An update failed to install just before this start: "install automatically" waits for
     /// the user until the next start, so a broken installer is not tried again and again.
     pub auto_update_paused: bool,
+    /// The text field whose typing run is the open undo gesture. The run ends as soon as that
+    /// field no longer has focus, however it lost it: a click elsewhere, a tab switch that stops
+    /// drawing the field, hiding the window. Until then nothing is saved.
+    pub typing: Option<egui::Id>,
 }
 
 impl Controller {
@@ -65,7 +69,29 @@ impl Controller {
             install_wanted: false,
             dismissed_update: None,
             auto_update_paused: false,
+            typing: None,
         }
+    }
+
+    /// Starts a typing run in the field `id`: its changes become one undo step.
+    pub fn begin_typing(&mut self, id: egui::Id) {
+        self.end_typing(true);
+        self.session.begin_gesture();
+        self.typing = Some(id);
+    }
+
+    /// Ends the typing run, if one is open: keeps it as one undo step and saves it, or (`keep`
+    /// false, Escape) takes it back.
+    pub fn end_typing(&mut self, keep: bool) {
+        if self.typing.take().is_none() {
+            return;
+        }
+        if keep {
+            self.session.commit_gesture();
+        } else {
+            self.session.cancel_gesture();
+        }
+        self.sync();
     }
 
     /// Loads the configuration from `config` (a missing file is an empty configuration) and
@@ -181,6 +207,10 @@ impl Controller {
 
     /// Takes in what the backend learned since the last call. Once per frame.
     pub fn tick(&mut self) {
+        // A hidden window has no focused field: a typing run left open would never be saved.
+        if !self.window_visible {
+            self.end_typing(true);
+        }
         self.reload_if_changed();
         self.sync();
         self.backend.poll(&mut self.live);

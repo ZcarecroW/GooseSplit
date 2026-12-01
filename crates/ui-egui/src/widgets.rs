@@ -28,6 +28,9 @@ pub enum Variant {
     Secondary,
     /// No fill until hovered.
     Ghost,
+    /// The bad status colours, for an action that cannot be taken back. Never the default
+    /// button: Enter does not press it.
+    Danger,
 }
 
 fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: CornerRadius, tokens: &Tokens) {
@@ -53,6 +56,10 @@ fn button_colors(tokens: &Tokens, variant: Variant, response: &Response, enabled
         }
         Variant::Secondary => (pick(tokens.surface.control, tokens.state.hover, tokens.state.pressed), tokens.line.control_edge, tokens.text.normal),
         Variant::Ghost => (pick(Color32::TRANSPARENT, tokens.state.hover, tokens.state.pressed), Color32::TRANSPARENT, tokens.text.normal),
+        Variant::Danger => {
+            let bad = &tokens.status.bad;
+            (pick(bad.bg, bad.border, bad.border), bad.border, bad.fg)
+        }
     };
     if enabled { (fill, edge, ink) } else { (tokens.surface.panel, tokens.line.divider, tokens.text.disabled) }
 }
@@ -346,8 +353,9 @@ pub fn elided(ui: &Ui, text: &str, font: FontId, ink: Color32, width: f32) -> st
 }
 
 /// A single-line text field in the house style, named by the label beside it. `mono` is for
-/// numbers and codes.
-pub fn text_field(ui: &mut Ui, text: &mut String, labelled_by: egui::Id, mono: bool, width: f32) -> Response {
+/// numbers and codes. Derive `id` from what the field edits, never from text that changes with
+/// state: a new id loses the keyboard focus.
+pub fn text_field(ui: &mut Ui, id: egui::Id, text: &mut String, labelled_by: egui::Id, mono: bool, width: f32) -> Response {
     let tokens = Tokens::get(ui.ctx());
     let font =
         if mono { FontId::new(tokens.font.mono, egui::FontFamily::Monospace) } else { FontId::new(tokens.font.body, egui::FontFamily::Proportional) };
@@ -355,7 +363,7 @@ pub fn text_field(ui: &mut Ui, text: &mut String, labelled_by: egui::Id, mono: b
         .scope(|ui| {
             // The house focus ring below is the focus cue; the field's own edge stays as it is.
             ui.visuals_mut().selection.stroke = Stroke::new(1.0, tokens.line.control_edge);
-            ui.add(egui::TextEdit::singleline(text).desired_width(width).font(font).align(Align2::LEFT_CENTER))
+            ui.add(egui::TextEdit::singleline(text).id(id).desired_width(width).font(font).align(Align2::LEFT_CENTER))
         })
         .inner
         .labelled_by(labelled_by);

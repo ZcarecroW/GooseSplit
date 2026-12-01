@@ -212,7 +212,14 @@ enum Outcome {
     UpdateStarted(Result<Release, (Release, String)>),
 }
 
-type Wake = Arc<dyn Fn() + Send + Sync>;
+/// Asks the window for a frame within the given time (zero: now).
+type Wake = Arc<dyn Fn(Duration) + Send + Sync>;
+
+/// How soon a change of the driver's status is drawn. Each program that starts or ends around
+/// the VPN changes it: with a busy rule (a terminal, an IDE, a build) that is dozens of times a
+/// second, and one frame each kept the window drawing all the time. Changes within this time
+/// share one frame.
+const STATUS_REPAINT_AFTER: Duration = Duration::from_millis(250);
 
 struct Real {
     agent: Arc<Agent>,
@@ -240,9 +247,10 @@ impl Backend {
     }
 
     /// Starts the driver agent and the worker. `wake` is called from other threads whenever
-    /// something new is ready, to ask for a repaint.
-    pub fn start(wake: impl Fn() + Send + Sync + Clone + 'static) -> Self {
-        let agent = Arc::new(Agent::spawn(goosesplit_splitdrv::service::shipped_file(), wake.clone()));
+    /// something new is ready, to ask for a frame within the time it is given (zero: now).
+    pub fn start(wake: impl Fn(Duration) + Send + Sync + Clone + 'static) -> Self {
+        let status_wake = wake.clone();
+        let agent = Arc::new(Agent::spawn(goosesplit_splitdrv::service::shipped_file(), move || status_wake(STATUS_REPAINT_AFTER)));
         let (jobs, inbox) = mpsc::channel();
         let (answers, outcomes) = mpsc::channel();
         let (worker_agent, worker_answers, worker_wake) = (agent.clone(), answers.clone(), wake.clone());
@@ -268,7 +276,7 @@ impl Backend {
         let spawned = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
             job(&|outcome| {
                 if answers.send(outcome).is_ok() {
-                    wake();
+                    wake(Duration::ZERO);
                 }
             });
         });
@@ -499,7 +507,7 @@ fn probe_exe() -> Option<PathBuf> {
     beside.is_file().then_some(beside)
 }
 
-fn worker(inbox: &Receiver<Job>, answers: &Sender<Outcome>, agent: &Agent, wake: &(impl Fn() + Send + Sync)) {
+fn worker(inbox: &Receiver<Job>, answers: &Sender<Outcome>, agent: &Agent, wake: &(impl Fn(Duration) + Send + Sync)) {
     let mut rules: Option<(bool, TunnelSelector, Vec<Rule>)> = None;
     loop {
         let job = match inbox.recv_timeout(RESOLVE_AGAIN) {
@@ -540,7 +548,7 @@ fn worker(inbox: &Receiver<Job>, answers: &Sender<Outcome>, agent: &Agent, wake:
         if answers.send(outcome).is_err() {
             return;
         }
-        wake();
+        wake(Duration::ZERO);
     }
 }
 

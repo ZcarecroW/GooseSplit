@@ -15,7 +15,7 @@ use serde_json::json;
 use crate::app::{App, DockTab};
 use crate::backend::{FirewallView, Loadable};
 use crate::controller::Controller;
-use crate::i18n::{tr, trf};
+use crate::i18n::{tr, trf, trn};
 use crate::icons::Icon;
 use crate::rules::{kind_name, rule_status, running_count};
 use crate::theme::{self, Tokens};
@@ -45,7 +45,7 @@ pub fn show(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
         body.show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = t.space.stack;
             match app.ui.dock_tab {
-                DockTab::Details => details(c, ui, t),
+                DockTab::Details => details(app, c, ui, t),
                 DockTab::Connections => connections(app, c, ui, t),
                 DockTab::Firewall => firewall(app, c, ui, t),
                 DockTab::Log => log(c, ui, t),
@@ -89,29 +89,34 @@ fn process_line(ui: &mut Ui, t: &Tokens, pid: u32, image: &Path, note: &str) {
     });
 }
 
-fn details(c: &mut Controller, ui: &mut Ui, t: &Tokens) {
+fn details(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
     let rule = c.session.selected().and_then(|id| c.session.document().rule(id).cloned());
     let Some(rule) = rule else {
         ui.label(muted(tr("Select a rule to see what it stands for."), t));
         return all_excluded(c, ui, t);
     };
-    rule_details(c, ui, t, &rule);
+    rule_details(app, c, ui, t, &rule);
 }
 
-fn rule_details(c: &mut Controller, ui: &mut Ui, t: &Tokens, rule: &Rule) {
+fn rule_details(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens, rule: &Rule) {
     widgets::property_row(ui, tr("Name"), |ui, label| {
-        let mut name = rule.name.clone();
-        let response = widgets::text_field(ui, &mut name, label, false, f32::INFINITY);
-        // One typing run is one undo step, saved when it ends; Escape (in `App::step`) takes it back.
-        if response.gained_focus() {
-            c.session.begin_gesture();
+        // The field's own text lives only while it has focus; otherwise it shows the rule's name
+        // as it is now (changed by undo, the CLI or another rule being selected). The id belongs
+        // to the rule, so selecting another rule ends the typing run.
+        let id = ui.make_persistent_id(("rule-name", rule.id.0));
+        if !ui.memory(|memory| memory.has_focus(id)) {
+            app.name_draft = None;
         }
-        if response.changed() && !name.trim().is_empty() {
+        let name = app.name_draft.get_or_insert_with(|| rule.name.clone());
+        let response = widgets::text_field(ui, id, name, label, false, f32::INFINITY);
+        // One typing run is one undo step, saved as typed. `App::step` ends it when the field
+        // loses focus; Escape takes it back.
+        if response.has_focus() && c.typing != Some(id) {
+            c.begin_typing(id);
+        }
+        // An empty name is not saved, but stays in the field while the new one is typed.
+        if response.changed() && !name.trim().is_empty() && *name != rule.name {
             c.run(commands::RULE_RENAME, json!({ "id": rule.id.0, "name": name }));
-        }
-        if response.lost_focus() {
-            c.session.commit_gesture();
-            c.sync();
         }
     });
     widgets::property_row(ui, tr("Type"), |ui, _| {
@@ -203,7 +208,7 @@ fn connections(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
     };
     // Only connections to somewhere: listening sockets and unconnected UDP say nothing about the route.
     let shown: Vec<_> = c.live.connections.iter().filter(|connection| connection.remote.is_some_and(|remote| !remote.ip().is_loopback())).collect();
-    ui.label(muted(trf("{n} open connection(s) of excluded apps", &[("n", &shown.len())]), t));
+    ui.label(muted(trn("{n} open connection of excluded apps", "{n} open connections of excluded apps", shown.len()), t));
     if status.excluded.is_empty() {
         ui.label(faint(tr("No excluded app is running."), t));
     }
@@ -293,7 +298,11 @@ fn firewall_report(c: &mut Controller, ui: &mut Ui, t: &Tokens, view: &FirewallV
         widgets::status_dot(ui, Some(Tone::Good), tr("Windows Firewall lets all of them out on this connection."));
         return;
     }
-    widgets::status_dot(ui, Some(Tone::Warn), &trf("{n} program(s) are blocked on this connection", &[("n", &blocked.len())]));
+    widgets::status_dot(
+        ui,
+        Some(Tone::Warn),
+        &trn("{n} program is blocked on this connection", "{n} programs are blocked on this connection", blocked.len()),
+    );
     let how = if view.needs_rules() {
         trf(
             "Create an outbound allow rule for each program below that covers the {profile} profile. In Windows Firewall Control: Rules Panel, new rule, Program = the path, Direction = Outbound, Action = Allow, Location = {profile} or All.",

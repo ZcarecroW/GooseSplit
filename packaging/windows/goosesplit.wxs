@@ -8,7 +8,9 @@
   kernel driver must not be registered from a folder a normal user can write to.
 
   The installer does not install the driver: the app offers that on first start, after checking
-  the file. Uninstalling closes the app in an orderly way and removes the driver, the autostart
+  the file. Its one page offers a desktop shortcut (DESKTOPSHORTCUT=0|1 on a silent install): on a
+  first install it is ticked, on an upgrade it is as chosen before. The page is GooseSplit's own;
+  the other pages (progress, errors, finish) come from WiX's UI extension. Uninstalling closes the app in an orderly way and removes the driver, the autostart
   task and the app's updates folder; an upgrade only closes the app and keeps all three. The app
   runs this installer itself to update (silently, through its update helper).
 -->
@@ -29,6 +31,19 @@
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!--
+      The desktop shortcut. Its registry value is the marker an upgrade reads to keep the choice:
+      it exists exactly while the shortcut is installed. Per machine, like the rest.
+    -->
+    <Property Id="PREVIOUSDESKTOPSHORTCUT">
+      <RegistrySearch Id="PreviousDesktopShortcut" Root="HKLM" Key="Software\GooseSplit" Name="DesktopShortcut" Type="raw" />
+    </Property>
+    <!-- Ticked on a first install and when the installed version has one; a value given on the
+         command line wins. Unticked is an empty property: a checkbox shows any value as ticked. -->
+    <SetProperty Id="DESKTOPSHORTCUT" Value="1" After="AppSearch" Sequence="first"
+                 Condition="NOT DESKTOPSHORTCUT AND (NOT WIX_UPGRADE_DETECTED OR PREVIOUSDESKTOPSHORTCUT)" />
 
     <ComponentGroup Id="Programs" Directory="INSTALLFOLDER">
       <Component Id="App">
@@ -48,6 +63,11 @@
       <File Id="Attribution" Source="$(var.Stage)\ATTRIBUTION.md" />
     </ComponentGroup>
 
+    <Component Id="DesktopShortcut" Directory="DesktopFolder" Condition="DESKTOPSHORTCUT = 1">
+      <Shortcut Id="Desktop" Name="GooseSplit" Description="Let chosen apps go around the VPN" Target="[INSTALLFOLDER]goosesplit.exe" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+      <RegistryValue Root="HKLM" Key="Software\GooseSplit" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
     <ComponentGroup Id="Driver" Directory="DriverFolder">
       <File Id="DriverSys" Source="$(var.Stage)\driver\mullvad-split-tunnel.sys" />
       <File Id="DriverCat" Source="$(var.Stage)\driver\mullvad-split-tunnel.cat" />
@@ -60,7 +80,57 @@
     <Feature Id="Main" Title="GooseSplit" Level="1">
       <ComponentGroupRef Id="Programs" />
       <ComponentGroupRef Id="Driver" />
+      <ComponentRef Id="DesktopShortcut" />
     </Feature>
+
+    <!--
+      The installer's pages. The first page is GooseSplit's own (WiX's dialog sources are under
+      the MS-RL, so none is copied here); the rest are referenced from WixToolset.UI.wixext.
+    -->
+    <UI Id="GooseSplitUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Segoe UI" Size="9" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Segoe UI" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Segoe UI" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="MaintenanceWelcomeDlg" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+      <!-- Running the installed version's own MSI again: repair or remove. -->
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" />
+
+      <Dialog Id="SetupDlg" Width="370" Height="270" Title="[ProductName] [ProductVersion] Setup">
+        <Control Id="Bitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no" Text="WixUI_Bmp_Dialog" />
+        <Control Id="Title" Type="Text" X="135" Y="20" Width="220" Height="40" Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Bigger}Install GooseSplit [ProductVersion]" />
+        <Control Id="Description" Type="Text" X="135" Y="70" Width="220" Height="120" Transparent="yes" NoPrefix="yes"
+                 Text="GooseSplit lets apps you choose go around your VPN. It installs into Program Files\GooseSplit and asks before it installs its split tunnel driver.&#13;&#10;&#13;&#10;GooseSplit is free software under the GNU General Public License, version 3 (LICENSE in the installation folder). It is unofficial and not affiliated with GOOSE B.V." />
+        <Control Id="DesktopShortcutCheckBox" Type="CheckBox" X="135" Y="200" Width="220" Height="18"
+                 Property="DESKTOPSHORTCUT" CheckBoxValue="1" Text="Create a &amp;desktop shortcut" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Install" Type="PushButton" X="212" Y="243" Width="80" Height="17" Default="yes" ElevationShield="yes" Text="&amp;Install">
+          <Publish Event="EndDialog" Value="Return" Condition="OutOfDiskSpace &lt;&gt; 1" />
+          <Publish Event="SpawnDialog" Value="OutOfDiskDlg" Condition="OutOfDiskSpace = 1" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+      <InstallUISequence>
+        <Show Dialog="SetupDlg" Before="ProgressDlg" Condition="NOT Installed" />
+      </InstallUISequence>
+    </UI>
+    <UIRef Id="WixUI_Common" />
 
     <!--
       Before the files go: ask the running app to close (it resets the driver and waits until it

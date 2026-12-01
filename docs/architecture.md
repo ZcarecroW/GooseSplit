@@ -85,6 +85,20 @@ Turning rules into programs is `winsys::resolve`: a program rule is its path, a 
 - Panels read the controller and change things only through `controller.run(id, params)`.
 - Colours and sizes come from `theme::Tokens` (the ArtCraft suite's values); the controls are drawn in `widgets.rs`.
 
+### Frames
+
+The window draws only when something changed, and never more than it must:
+
+- Frames start at most every 8.3 ms (`app::MIN_FRAME`). egui's hover fades ask for the next frame at once and rely on vsync to wait, which does not hold on Windows for a covered window or with some drivers; uncapped, an egui app was measured at ~1000 frames a second.
+- A change of the driver's status asks for a frame within 250 ms (`backend::STATUS_REPAINT_AFTER`), so changes in that time share one. Every program that starts or ends around the VPN is such a change: with a rule for a terminal or an IDE that is dozens a second during a build, and one frame each kept the window drawing all the time (2 % of a core, 5-12 frames a second, against 0.2 % and about one now). Answers to the user's own requests are drawn at once.
+- `GOOSESPLIT_FRAME_STATS=1` logs every five seconds how many frames were drawn and how long their work took, and each frame that took more than 50 ms. The first frame logs how long the start took (about 0.2 s; a freshly installed exe is slower on its first start while Windows Defender scans it).
+
+Measured on the installed 0.1.4 with three rules, in the real window: idle 0 %, the pointer resting on a button 1.2 %, partly off-screen 0-0.3 % of one core; 85 MB working set.
+
+### Typing
+
+The rule name field keeps its own text only while it has focus, and otherwise shows the rule's name as it is (after undo, a change by the CLI, another rule selected). Typing is saved as it happens, as one undo step: the run ends when the field no longer has focus, however that happened (a click elsewhere, a tab switch that stops drawing the field, hiding the window). Ending it only on egui's `lost_focus` left it open when the field simply stopped being drawn: nothing was saved, and the next Escape took the new name back.
+
 ## The connection test
 
 `goosesplit-probe.exe` asks an IP echo service for the public address through an unbound socket. The backend keeps this helper on the driver's list at all times. "Test connection" compares the helper's answer with the answer the app itself gets: the app is not excluded, the helper is. Two different addresses prove that the driver redirects, that the direct adapter has a route, and that no firewall is in the way.
@@ -123,3 +137,5 @@ The driver, administrator rights and a VPN connection cannot be part of `cargo t
 - `--minimized` starts hidden; a second start shows the window;
 - "Start with Windows" creates and removes the scheduled task;
 - the MSI installs, upgrades over the running (hidden) app within seconds and without asking for a restart, keeping driver and rules, and uninstalls leaving nothing but the configuration file. `RmShutdown` from the Restart Manager API on the app's exe must return 0.
+- the MSI's page: the desktop shortcut box is ticked on a first install and unticked on an upgrade from a version without a shortcut; ticked, it creates the shortcut on the public desktop and the marker `HKLM\Software\GooseSplit\DesktopShortcut`; a silent upgrade keeps it, `DESKTOPSHORTCUT=0` removes it. With the app running, an upgrade with the page shows Windows' "files in use" page, whose default (close the app) is right. Windows Installer's buttons and checkboxes are Win32 controls: `BM_GETCHECK` reads a box, a posted `BM_CLICK` presses a control.
+- performance in the real window with `GOOSESPLIT_FRAME_STATS=1`: idle, the pointer on a button, partly off-screen, during a build in an excluded terminal (see "Frames").

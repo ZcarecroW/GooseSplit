@@ -1,7 +1,8 @@
 //! The dialogs. One is open at a time; while it is, menus and shortcuts are off.
 //!
 //! Every dialog is drawn by [`frame`]: the same surface, padding and width, a title, a footer of
-//! fixed height. Escape or a click beside the dialog cancels, Enter takes the primary action.
+//! fixed height. Escape or a click beside the dialog cancels, Enter takes the primary action
+//! (never one that cannot be taken back).
 
 use std::path::PathBuf;
 
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use crate::app::{App, driver_summary};
 use crate::backend::{Loadable, UpdateState, VERSION};
 use crate::controller::Controller;
-use crate::i18n::{tr, trf};
+use crate::i18n::{tr, trf, trn};
 use crate::icons::Icon;
 use crate::rules::paint_app_icon;
 use crate::theme::{self, Appearance, Tokens};
@@ -247,7 +248,7 @@ fn add_store(c: &mut Controller, ctx: &egui::Context, t: &Tokens, search: &mut S
                 let listed = apps.iter().filter(|app| !app.install_dir.to_string_lossy().to_lowercase().contains(SYSTEM_APPS));
                 for app in listed.filter(|app| matches(search, &[&app.display_name, &app.family_name])) {
                     let exists = rules.iter().any(|rule| rule.same_target(RuleKind::StoreApp, &app.family_name));
-                    let note = if exists { tr("Already added").to_owned() } else { trf("{n} program(s)", &[("n", &app.exes.len())]) };
+                    let note = if exists { tr("Already added").to_owned() } else { trn("{n} program", "{n} programs", app.exes.len()) };
                     let is_picked = picked.as_deref() == Some(app.family_name.as_str());
                     let exe = app.exes.first().map(PathBuf::as_path);
                     let row = PickRow { exe, name: &app.display_name, second: &app.family_name, note: &note, picked: is_picked, enabled: !exists };
@@ -466,7 +467,8 @@ fn update_summary(c: &Controller, mode: UpdateMode) -> (Option<Tone>, String) {
 fn remove_driver(c: &mut Controller, ctx: &egui::Context, t: &Tokens) -> bool {
     let outcome = frame(ctx, t, "remove-driver", tr("Remove the split tunnel driver?"), t.size.dialog_width, |ui| {
         ui.label(RichText::new(tr("No app can go around the VPN until the driver is installed again. Your rules stay.")).color(t.text.muted));
-        footer(ui, t, &[(tr("Cancel"), Variant::Ghost, true), (tr("Remove"), Variant::Primary, true)], true).map(|index| index == 1)
+        // Enter does not remove the driver: only a click on the button does.
+        footer(ui, t, &[(tr("Cancel"), Variant::Ghost, true), (tr("Remove"), Variant::Danger, true)], false).map(|index| index == 1)
     });
     if matches!(outcome, Outcome::Confirm) {
         c.backend.remove_driver();
@@ -477,7 +479,8 @@ fn remove_driver(c: &mut Controller, ctx: &egui::Context, t: &Tokens) -> bool {
 fn rename_profile(c: &mut Controller, ctx: &egui::Context, t: &Tokens, name: &mut String) -> bool {
     let outcome = frame(ctx, t, "rename-profile", tr("Rename profile"), t.size.dialog_width, |ui| {
         let label = ui.label(RichText::new(tr("Name")).size(t.font.label).color(t.text.muted)).id;
-        widgets::text_field(ui, name, label, false, ui.available_width()).request_focus_once(ui);
+        let id = ui.make_persistent_id("profile-name");
+        widgets::text_field(ui, id, name, label, false, ui.available_width()).request_focus_once(ui);
         footer(ui, t, &[(tr("Cancel"), Variant::Ghost, true), (tr("Rename"), Variant::Primary, !name.trim().is_empty())], true)
             .map(|index| index == 1)
     });

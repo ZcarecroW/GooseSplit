@@ -233,7 +233,7 @@ fn window_states() {
     render(empty, window, &dir.join("window-empty.png"));
 
     type Make = fn() -> Dialog;
-    let dialogs: [(&str, Make); 4] = [
+    let dialogs: [(&str, Make); 5] = [
         ("dialog-add-running", || Dialog::AddRunning {
             search: String::new(),
             picked: Some(PathBuf::from(r"C:\Users\me\AppData\Roaming\Spotify\Spotify.exe")),
@@ -241,6 +241,7 @@ fn window_states() {
         ("dialog-settings", || Dialog::Settings),
         ("dialog-test", || Dialog::Test),
         ("dialog-about", || Dialog::About),
+        ("dialog-remove-driver", || Dialog::RemoveDriver),
     ];
     for (name, dialog) in dialogs {
         let mut app = filled(Appearance::Dark, DockTab::Details);
