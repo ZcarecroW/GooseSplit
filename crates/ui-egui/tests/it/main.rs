@@ -1,11 +1,16 @@
 //! The shell's one integration binary: the app driven headlessly through its accessibility tree,
-//! the way a user (or a screen reader) reaches it. No driver and no file is touched: the
-//! controller is headless.
+//! the way a user (or a screen reader) reaches it. No driver is touched, and no file but the
+//! temporary configurations of the tests about saving.
 
+use std::sync::{Arc, Mutex};
+
+use egui::accesskit::Role;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{By, Queryable as _};
 use goosesplit_engine::commands;
 use goosesplit_splitdrv::{DriverState, Status};
+use goosesplit_ui_egui::backend::Backend;
+use goosesplit_ui_egui::controller::Controller;
 use goosesplit_ui_egui::dialogs::Dialog;
 use goosesplit_ui_egui::{App, UiState};
 use serde_json::json;
@@ -186,7 +191,6 @@ fn like_windows_follows_windows_while_the_app_runs_and_the_title_bar_steps_throu
 
 #[test]
 fn a_rename_is_kept_when_the_field_is_left_by_switching_tabs_and_a_later_escape_leaves_it_alone() {
-    use egui_kittest::kittest::By;
     // Found by review: the typing run ended only on `lost_focus`, which a field that is no
     // longer drawn never reports. The run stayed open: nothing was saved, and the next Escape
     // anywhere took the new name back.
@@ -213,4 +217,148 @@ fn a_rename_is_kept_when_the_field_is_left_by_switching_tabs_and_a_later_escape_
     // One undo step takes the whole run back.
     harness.state_mut().run(commands::UNDO, serde_json::Value::Null);
     assert_eq!(rules(&harness), [("Browser".to_owned(), true)]);
+}
+
+/// A configuration file of a test's own, removed with it.
+struct Config(std::path::PathBuf);
+
+impl Config {
+    fn new(test: &str) -> Self {
+        let folder = std::env::temp_dir().join(format!("goosesplit-ui-test-{}-{test}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        Self(folder.join("config.gsplit"))
+    }
+
+    /// Gives `harness` a controller over this file, as if the app had just been started.
+    fn open(&self, harness: &mut Harness<'_, App>) {
+        harness.state_mut().controller = Arc::new(Mutex::new(Controller::open(self.0.clone(), Backend::headless())));
+    }
+
+    fn saved(&self) -> goosesplit_core::Document {
+        goosesplit_engine::Session::load(&std::fs::read(&self.0).unwrap()).unwrap().document().clone()
+    }
+}
+
+impl Drop for Config {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+    }
+}
+
+/// A selected rule "Browser" with the keyboard in its name field.
+fn typing_a_name(harness: &mut Harness<'_, App>) {
+    let id = harness.state_mut().run(commands::RULE_ADD, json!({ "kind": "exe", "target": r"C:\apps\browser.exe", "name": "Browser" })).unwrap();
+    harness.state_mut().run(commands::RULE_SELECT, json!({ "id": id["id"] }));
+    harness.run();
+    harness.get(name_field()).focus();
+    harness.run();
+}
+
+fn name_field() -> By<'static> {
+    By::new().role(Role::TextInput).label("Name")
+}
+
+#[test]
+fn switching_off_while_a_name_is_typed_takes_effect_at_once_and_escape_does_not_switch_on_again() {
+    // Found by review: the switch joined the open typing run. The driver was not told, nothing
+    // was saved, and Escape turned split tunneling back on.
+    let config = Config::new("switch");
+    let mut harness = harness();
+    config.open(&mut harness);
+    typing_a_name(&mut harness);
+    harness.get(name_field()).type_text(" beta");
+    harness.run();
+    // The way the notification-area menu does it: the field keeps its focus.
+    App::lock(&harness.state().controller).toggle_enabled();
+    let saved = config.saved();
+    assert!(!saved.enabled);
+    assert_eq!(saved.active_profile().rules[0].name, "Browser beta");
+    harness.run();
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert!(!App::lock(&harness.state().controller).enabled());
+    assert!(!config.saved().enabled);
+}
+
+#[test]
+fn quitting_while_a_name_is_typed_saves_it() {
+    let config = Config::new("quit");
+    let mut harness = harness();
+    config.open(&mut harness);
+    typing_a_name(&mut harness);
+    harness.get(name_field()).type_text(" beta");
+    harness.run();
+    App::lock(&harness.state().controller).shutdown();
+    assert_eq!(config.saved().active_profile().rules[0].name, "Browser beta");
+}
+
+#[test]
+fn undo_while_a_name_is_typed_takes_back_the_typing_and_the_field_shows_it() {
+    let mut harness = harness();
+    typing_a_name(&mut harness);
+    harness.get(name_field()).type_text(" beta");
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    assert_eq!(rules(&harness), [("Browser".to_owned(), true)]);
+    assert_eq!(harness.get(name_field()).value().as_deref(), Some("Browser"));
+    // Typing goes on from there, as a step of its own.
+    harness.get(name_field()).type_text("!");
+    harness.run();
+    assert_eq!(rules(&harness), [("Browser!".to_owned(), true)]);
+}
+
+#[test]
+fn a_configuration_that_cannot_be_opened_is_not_overwritten_and_loads_once_it_can() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    // Found by review: a file held by another program counted as an empty configuration, and the
+    // next change wrote that over the user's rules.
+    let config = Config::new("locked");
+    let mut harness = harness();
+    config.open(&mut harness);
+    harness.state_mut().run(commands::RULE_ADD, json!({ "kind": "folder", "target": r"D:\games", "name": "Games" }));
+
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&config.0).unwrap();
+    let mut controller = Controller::open(config.0.clone(), Backend::headless());
+    assert!(controller.session.document().active_profile().rules.is_empty());
+    assert!(controller.live.notices.iter().any(|(_, error)| *error), "the user is not told");
+    drop(held);
+    // The file is free again, but this session still does not know what is in it.
+    controller.run(commands::RULE_ADD, json!({ "kind": "exe", "target": r"C:\apps\browser.exe" }));
+    assert_eq!(config.saved().active_profile().rules[0].name, "Games");
+    controller.tick();
+    assert_eq!(controller.session.document().active_profile().rules[0].name, "Games");
+    // From here on it saves again.
+    controller.run(commands::RULE_ADD, json!({ "kind": "exe", "target": r"C:\apps\browser.exe" }));
+    assert_eq!(config.saved().active_profile().rules.len(), 2);
+}
+
+#[test]
+fn enter_presses_the_focused_button_of_a_dialog_and_not_its_default() {
+    let mut harness = harness();
+    harness.state_mut().dialog = Some(Dialog::Settings);
+    harness.run();
+    harness.get_by_label("Check now").focus();
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    harness.get_by_label("Check now");
+    // With nothing focused it closes the dialog.
+    harness.ctx.memory_mut(|memory| memory.stop_text_input());
+    if let Some(focused) = harness.ctx.memory(|memory| memory.focused()) {
+        harness.ctx.memory_mut(|memory| memory.surrender_focus(focused));
+    }
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert!(harness.query_by_label("Check now").is_none());
+}
+
+#[test]
+fn a_long_profile_name_leaves_room_for_the_toolbar() {
+    let mut harness = harness();
+    let name = "A very long profile name ".repeat(4);
+    harness.state_mut().run(commands::PROFILE_RENAME, json!({ "name": name }));
+    harness.run();
+    let profile = harness.get_by_role_and_label(Role::Button, name.trim()).rect();
+    assert!(profile.width() < 220.0, "{profile:?}");
 }

@@ -56,7 +56,7 @@ The side effect is documented in the README: with the flag cleared, any program 
 ### Leaving things as they were
 
 - Shutdown resets the driver (filters removed, process list forgotten) before the device handle is closed. That holds for every way out: quitting, `--quit`, and Windows asking the app to end (sign-out, shutdown, or the Restart Manager on behalf of an installer). The last one arrives as `WM_ENDSESSION`, or `WM_CLOSE` on the hidden window; `winsys::window::Window::on_end_request` catches both, because a hidden window draws no frames and an app that ignores the Restart Manager gets its helper windows closed and loses its notification-area icon. Without the agent nobody would update the addresses, so the driver must not stay engaged.
-- The driver is never unloaded without a successful reset: an initialized driver that is unloaded leaves callbacks registered and can crash Windows.
+- The driver is never unloaded without a successful reset: an initialized driver that is unloaded crashes Windows on purpose (`KeBugCheckEx` in its unload routine). So "Remove driver" opens a device that this run never attached to and resets it first (`driver::reset_before_unload`); if that fails, the driver stays.
 - The driver's filters go into two Windows Filtering Platform sublayers the agent creates. They are soft permits and blocks for excluded apps only, so Windows Firewall and any other firewall keep the last word.
 
 ## The configuration and its commands
@@ -65,7 +65,11 @@ The configuration is one JSON file (`%APPDATA%\GooseSplit\config.gsplit`): profi
 
 Every change is a command in `engine::commands` with a stable dotted id (`rule.add`, `profile.activate`, `split.setEnabled`). The window's buttons and menus, the notification-area menu and `goosesplit-cli do <id>` all run the same commands, and undo belongs to the engine. The engine knows nothing about Windows: it only says which rules are effective.
 
-Turning rules into programs is `winsys::resolve`: a program rule is its path, a folder rule is every `.exe` under the folder, a Store-app rule is every `.exe` of the package where it is installed today. The worker resolves again every minute, because a game update adds programs.
+Turning rules into programs is `winsys::resolve`: a program rule is its path, a folder rule is every `.exe` under the folder, a Store-app rule is every `.exe` of the package where it is installed today. The worker resolves again every minute, because a game update adds programs. A folder search has limits (depth, number of programs), and a rule that hit one says so instead of pretending to be complete.
+
+Paused rules are resolved too, for the window, but their programs are left out of the driver's plan (`backend::programs`). `backend::Planner` keeps plans in the order of the user's changes: switching off goes to the driver at once, without waiting for a folder search, and a search that ends after a newer change is dropped.
+
+A configuration file that exists but cannot be opened (held by a backup, forbidden) is never written over: the controller runs without rules, says so, and loads the file as soon as it can be read. A damaged file is moved aside to a free name first.
 
 ## The window
 
@@ -80,7 +84,7 @@ Turning rules into programs is `winsys::resolve`: a program rule is its path, a 
    the visible window        notification-area menu, timer
 ```
 
-- `Controller` is the whole app except its pixels. It is shared behind a mutex because a hidden window draws no frames: the notification-area menu and a small timer act on the controller directly, so "turn split tunneling off" and a configuration changed by the CLI work while the window is hidden.
+- `Controller` is the whole app except its pixels. It is shared behind a mutex because a hidden window cannot be relied on to draw frames (eframe draws one when a repaint is asked for): the notification-area menu and a small timer act on the controller directly, so "turn split tunneling off" and a configuration changed by the CLI work while the window is hidden.
 - `Backend` keeps the frame from blocking. Requests are jobs for one worker thread; answers land in `Live` on a later frame. A headless backend answers nothing: the UI tests and the offscreen renderer use it and fill `Live` by hand.
 - Panels read the controller and change things only through `controller.run(id, params)`.
 - Colours and sizes come from `theme::Tokens` (the ArtCraft suite's values); the controls are drawn in `widgets.rs`.
@@ -97,7 +101,11 @@ Measured on the installed 0.1.4 with three rules, in the real window: idle 0 %, 
 
 ### Typing
 
-The rule name field keeps its own text only while it has focus, and otherwise shows the rule's name as it is (after undo, a change by the CLI, another rule selected). Typing is saved as it happens, as one undo step: the run ends when the field no longer has focus, however that happened (a click elsewhere, a tab switch that stops drawing the field, hiding the window). Ending it only on egui's `lost_focus` left it open when the field simply stopped being drawn: nothing was saved, and the next Escape took the new name back.
+The rule name field keeps its own text only while it has focus, and otherwise shows the rule's name as it is (after undo, a change by the CLI, another rule selected). Typing is saved as it happens, as one undo step: the run ends when the field no longer has focus, however that happened (a click elsewhere, a tab switch that stops drawing the field, hiding the window). Ending it only on egui's `lost_focus` left it open when the field simply stopped being drawn: nothing was saved, and the next Escape took the new name back. Any other command ends the run first (`Controller::run`), so a switch flipped while the field has focus takes effect at once and Escape does not flip it back; so does quitting.
+
+## The firewall report
+
+The controller asks for the report on its own whenever the programs in effect or the direct adapter change (`Controller::upkeep_firewall`), because the warning about blocked programs must not depend on the Firewall tab having been opened. While programs are blocked it asks again every 30 seconds, so that the warning goes away once the user has made the rule. All this only while the window is visible.
 
 ## The connection test
 
@@ -135,7 +143,9 @@ The driver, administrator rights and a VPN connection cannot be part of `cargo t
 - child processes of an excluded program are excluded;
 - quitting (window, notification area, `--quit`) leaves the driver reset and the route flag restored; so does the first orderly exit after a hard kill;
 - `--minimized` starts hidden; a second start shows the window;
-- "Start with Windows" creates and removes the scheduled task;
+- "Start with Windows" creates and removes the scheduled task; a copy outside Program Files does not offer it (`autostart::is_protected`: the task runs with administrator rights);
+- "Remove driver" right after a start without a VPN, and after a hard kill;
+- a paused rule's program uses the VPN again after it reconnects;
 - the MSI installs, upgrades over the running (hidden) app within seconds and without asking for a restart, keeping driver and rules, and uninstalls leaving nothing but the configuration file. `RmShutdown` from the Restart Manager API on the app's exe must return 0.
 - the MSI's page: the desktop shortcut box is ticked on a first install and unticked on an upgrade from a version without a shortcut; ticked, it creates the shortcut on the public desktop and the marker `HKLM\Software\GooseSplit\DesktopShortcut`; a silent upgrade keeps it, `DESKTOPSHORTCUT=0` removes it. With the app running, an upgrade with the page shows Windows' "files in use" page, whose default (close the app) is right. Windows Installer's buttons and checkboxes are Win32 controls: `BM_GETCHECK` reads a box, a posted `BM_CLICK` presses a control.
 - performance in the real window with `GOOSESPLIT_FRAME_STATS=1`: idle, the pointer on a button, partly off-screen, during a build in an excluded terminal (see "Frames").

@@ -29,6 +29,11 @@ impl History {
         self.gesture.is_some()
     }
 
+    /// Whether the open gesture, if any, has changed the document.
+    pub(crate) fn gesture_changed(&self, current: &Document) -> bool {
+        self.gesture.as_ref().is_some_and(|start| start != current)
+    }
+
     /// Records the document as it was before a change. Changes inside a gesture are not recorded
     /// one by one: the gesture's start is its single step.
     pub(crate) fn record(&mut self, before: Document) {

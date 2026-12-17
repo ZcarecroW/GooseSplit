@@ -127,9 +127,34 @@ pub enum OpenError {
     Other(#[source] io::Error),
 }
 
+/// What waiting for the driver's next event came to.
+pub(crate) enum Waited {
+    Event(Event),
+    /// An event this build does not understand (unknown kind, damaged buffer). The queue goes on.
+    Unreadable,
+    /// The quit signal was given.
+    Quit,
+}
+
 /// The open device. The driver accepts one handle at a time.
 pub struct Device {
     file: File,
+}
+
+/// Makes sure the loaded driver may be unloaded: that it is in its *Started* state, resetting it
+/// if it is not. The driver itself is asked, whatever this process did with it before: unloaded
+/// in any other state it resets itself, and stops Windows with a blue screen when that fails.
+pub fn reset_before_unload() -> Result<(), String> {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(OpenError::NotLoaded) => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    match device.state().map_err(|error| error.to_string())? {
+        State::Started => Ok(()),
+        State::Zombie => Err("it is stuck after a failed reset".to_owned()),
+        _ => device.reset().map_err(|error| error.to_string()),
+    }
 }
 
 impl Device {
@@ -260,8 +285,8 @@ impl Device {
         }
     }
 
-    /// Waits for the driver's next event, or until `quit` is signalled (then `Ok(None)`).
-    pub(crate) fn next_event(&self, quit: &Handle) -> io::Result<Option<Event>> {
+    /// Waits for the driver's next event, or until `quit` is signalled.
+    pub(crate) fn next_event(&self, quit: &Handle) -> io::Result<Waited> {
         let done = win::event(true)?;
         let mut overlapped = OVERLAPPED { hEvent: done.0, ..Default::default() };
         let mut buffer = vec![0u8; EVENT_BUFFER_BYTES];
@@ -274,10 +299,11 @@ impl Device {
             // SAFETY: `overlapped` belongs to the operation started above on this handle.
             let _ = unsafe { CancelIoEx(self.handle(), Some(&overlapped)) };
             let _ = self.finish(&overlapped);
-            return Ok(None);
+            let quitting = win::wait(quit, 0);
+            return if quitting { Ok(Waited::Quit) } else { Err(io::Error::other("waiting for a driver event failed")) };
         }
         let written = self.finish(&overlapped)?;
-        Ok(parse_event(buffer.get(..written).unwrap_or_default()))
+        Ok(parse_event(buffer.get(..written).unwrap_or_default()).map_or(Waited::Unreadable, Waited::Event))
     }
 }
 

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
-use crate::driver::{Addresses, Device, Event, OpenError, State};
+use crate::driver::{self, Addresses, Device, Event, OpenError, State, Waited};
 use crate::net::{self, Adapter, TunnelSelector};
 use crate::paths::{self, Volumes};
 use crate::service::{self, ServiceState};
@@ -95,8 +95,13 @@ pub struct Status {
     /// Programs of the plan whose path could not be turned into a device path, with the reason.
     pub skipped: Vec<(PathBuf, String)>,
     pub excluded: Vec<ExcludedProcess>,
-    /// Oldest first.
+    /// Oldest first. Only the newest lines are kept; see `logged`.
     pub log: VecDeque<LogLine>,
+    /// How many lines were ever logged, dropped ones included: a reader that remembers this
+    /// number knows how many of the lines in `log` are new to it.
+    pub logged: u64,
+    /// How many requests to install or remove the driver have been carried out or have failed.
+    pub actions_done: u64,
 }
 
 #[derive(Clone)]
@@ -142,6 +147,7 @@ impl Shared {
                 status.log.pop_front();
             }
             status.log.push_back(LogLine { time: SystemTime::now(), level, text });
+            status.logged += 1;
         });
     }
 }
@@ -246,6 +252,8 @@ struct Worker {
     opened_routes: Vec<(u32, bool)>,
     /// The last failure that was logged, so a problem that stays is reported once.
     last_failure: Option<String>,
+    /// The same for a default route that could not be made usable, which is tried on every pass.
+    last_route_failure: Option<String>,
 }
 
 impl Worker {
@@ -262,6 +270,7 @@ impl Worker {
             volumes: Volumes::load(),
             opened_routes: Vec::new(),
             last_failure: None,
+            last_route_failure: None,
         }
     }
 
@@ -284,8 +293,14 @@ impl Worker {
                     }
                 }
                 Request::Refresh | Request::NetworkChanged => self.sync(),
-                Request::Install => self.install(),
-                Request::Remove => self.remove(),
+                Request::Install => {
+                    self.install();
+                    self.shared.update(|status| status.actions_done += 1);
+                }
+                Request::Remove => {
+                    self.remove();
+                    self.shared.update(|status| status.actions_done += 1);
+                }
                 Request::Event(event) => self.on_event(event),
                 Request::Shutdown => break,
             }
@@ -332,11 +347,18 @@ impl Worker {
                         if !self.opened_routes.contains(&key) {
                             self.opened_routes.push(key);
                         }
+                        self.last_route_failure = None;
                         let family = if v6 { "IPv6" } else { "IPv4" };
                         self.shared
                             .log(LogLevel::Info, format!("Default routes of {} ({family}) are usable again for excluded apps.", internet.name));
                     }
-                    Err(error) => self.shared.log(LogLevel::Error, format!("Could not make the default route of {} usable: {error}", internet.name)),
+                    Err(error) => {
+                        let text = format!("Could not make the default route of {} usable: {error}", internet.name);
+                        if self.last_route_failure.as_ref() != Some(&text) {
+                            self.shared.log(LogLevel::Error, text.clone());
+                            self.last_route_failure = Some(text);
+                        }
+                    }
                 },
                 // Already clear although a Windows VPN connection with a default route is up:
                 // Windows always sets the flag for those, so an earlier run of this app that did
@@ -360,34 +382,42 @@ impl Worker {
         }
     }
 
-    /// Resets the driver and lets go of it. Returns whether the driver may be unloaded.
-    fn release(&mut self) -> bool {
+    /// Resets the driver and lets go of it. Whether it may be unloaded then is for
+    /// [`driver::reset_before_unload`] to say: having nothing to let go of does not mean so.
+    fn release(&mut self) {
         let adapters = net::adapters().unwrap_or_default();
         self.close_routes(None, net::pick_tunnel(&adapters, &self.plan.tunnel).is_some());
-        let Some(attached) = self.attached.take() else { return true };
+        self.forget();
+        let Some(attached) = self.attached.take() else { return };
         let reset = attached.device.reset();
         if let Err(error) = &reset {
             self.shared.log(LogLevel::Error, format!("The driver could not be reset: {error}. Restart Windows before removing it."));
         }
         attached.detach();
-        self.applied_paths.clear();
-        self.applied_addresses = None;
-        self.excluded.clear();
         self.shared.update(|status| {
             status.excluded.clear();
             status.configured = 0;
         });
-        reset.is_ok()
+    }
+
+    /// Forgets what the driver was told and what it reported: it starts afresh.
+    fn forget(&mut self) {
+        self.applied_paths.clear();
+        self.applied_addresses = None;
+        self.excluded.clear();
     }
 
     fn remove(&mut self) {
         if !is_elevated() {
             return self.fail("Removing the driver needs administrator rights.".to_owned());
         }
-        if !self.release() {
-            return self.fail("The driver was not removed because it could not be reset. Restart Windows and try again.".to_owned());
+        self.release();
+        // A stopped service has no driver in memory. Otherwise the driver must say it is reset.
+        let loaded = !matches!(service::state(), Ok(ServiceState::NotInstalled | ServiceState::Stopped));
+        if loaded && let Err(error) = driver::reset_before_unload() {
+            return self.fail(format!("The driver was not removed because it could not be reset: {error}. Restart Windows and try again."));
         }
-        // SAFETY: `release` reset the driver and closed its device handle.
+        // SAFETY: the driver is not loaded, or was just found reset, and no device handle is open.
         let removed = unsafe { service::remove() };
         match removed {
             Ok(()) => {
@@ -421,12 +451,13 @@ impl Worker {
             .spawn(move || {
                 loop {
                     match events_device.next_event(&events_quit) {
-                        Ok(Some(event)) => {
+                        Ok(Waited::Event(event)) => {
                             if requests.send(Request::Event(event)).is_err() {
                                 break;
                             }
                         }
-                        Ok(None) => break,
+                        Ok(Waited::Unreadable) => log::warn!("the driver reported an event this version does not understand"),
+                        Ok(Waited::Quit) => break,
                         // A reset aborts the pending request; give the driver a moment, then ask
                         // again, unless the agent is letting go of the driver.
                         Err(_) => {
@@ -439,9 +470,7 @@ impl Worker {
             })
             .map_err(|error| error.to_string())?;
         self.attached = Some(Attached { device, quit, events: Some(events) });
-        self.applied_paths.clear();
-        self.applied_addresses = None;
-        self.excluded.clear();
+        self.forget();
         self.volumes = Volumes::load();
         self.shared.log(LogLevel::Info, "Connected to the split tunnel driver.");
         Ok(())
@@ -565,15 +594,27 @@ impl Worker {
                 if let Some(attached) = self.attached.take() {
                     attached.detach();
                 }
+                self.forget();
                 Err(format!("The driver was in an unexpected state ({other:?}); reconnecting."))
             }
         }
     }
 
+    /// The path people know for a device path. A drive that came after the driver was opened is
+    /// looked up again.
+    fn dos_path(&mut self, device_path: &str) -> PathBuf {
+        let path = self.volumes.to_dos(device_path);
+        if path.as_os_str() != device_path {
+            return path;
+        }
+        self.volumes = Volumes::load();
+        self.volumes.to_dos(device_path)
+    }
+
     fn on_event(&mut self, event: Event) {
         match event {
             Event::Started { pid, reason, image } => {
-                let image = self.volumes.to_dos(&image);
+                let image = self.dos_path(&image);
                 self.shared.log(LogLevel::Info, format!("Going around the VPN: {} (pid {pid})", image.display()));
                 self.excluded.insert(pid, ExcludedProcess { pid, image, inherited: reason.by_inheritance() });
             }
@@ -581,11 +622,12 @@ impl Worker {
                 self.excluded.remove(&pid);
             }
             Event::StartFailed { pid, image } => {
-                self.shared.log(LogLevel::Error, format!("The driver could not exclude {} (pid {pid}).", self.volumes.to_dos(&image).display()));
+                let image = self.dos_path(&image);
+                self.shared.log(LogLevel::Error, format!("The driver could not exclude {} (pid {pid}).", image.display()));
             }
             Event::StopFailed { pid, image } => {
-                self.shared
-                    .log(LogLevel::Error, format!("The driver could not stop excluding {} (pid {pid}).", self.volumes.to_dos(&image).display()));
+                let image = self.dos_path(&image);
+                self.shared.log(LogLevel::Error, format!("The driver could not stop excluding {} (pid {pid}).", image.display()));
             }
             Event::Message { status, text } => self.shared.log(LogLevel::Error, format!("Driver: {text} (status {status:#010x})")),
         }

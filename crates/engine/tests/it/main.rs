@@ -35,7 +35,7 @@ fn a_command_without_an_id_acts_on_the_selection_and_the_selection_never_dangles
 #[test]
 fn a_script_that_names_a_rule_needs_no_selection() {
     let mut session = Session::default();
-    let first = add(&mut session, r"C:irst.exe");
+    let first = add(&mut session, r"C:\first.exe");
     let second = add(&mut session, r"C:\second.exe");
     session.execute(commands::RULE_SELECT, &Value::Null).unwrap();
     assert_eq!(session.selected(), None);
@@ -183,4 +183,15 @@ fn saving_keeps_the_configuration_and_only_mark_saved_clears_dirty() {
     session.mark_saved();
     assert!(!session.is_dirty());
     assert_eq!(Session::load(&bytes).unwrap().document(), session.document());
+}
+
+#[test]
+fn a_rule_of_another_profile_can_be_renamed_by_id_while_the_active_profile_is_empty() {
+    // Found by review: "there are no rules" looked at the active profile only.
+    let mut session = Session::default();
+    let id = add(&mut session, r"C:\first.exe");
+    session.execute(commands::PROFILE_ADD, &Value::Null).unwrap();
+    assert!(session.document().active_profile().rules.is_empty());
+    session.execute(commands::RULE_RENAME, &json!({ "id": id, "name": "First" })).unwrap();
+    assert_eq!(session.document().rule(goosesplit_core::RuleId(id)).unwrap().name, "First");
 }

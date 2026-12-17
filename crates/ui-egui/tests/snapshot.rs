@@ -76,6 +76,8 @@ fn engaged() -> Status {
             line(LogLevel::Warning, "The driver's firewall sublayers stay until the next restart."),
             line(LogLevel::Info, r"Going around the VPN: C:\Program Files\Mozilla Firefox\firefox.exe (pid 9120)"),
         ]),
+        logged: 6,
+        actions_done: 0,
     }
 }
 
@@ -257,6 +259,15 @@ fn window_states() {
     let offered = filled(Appearance::Light, DockTab::Details);
     App::lock(&offered.controller).live.update = UpdateState::Available(newer_release());
     render(offered, window, &dir.join("window-update.png"));
+    // Settings of a portable copy, under a profile with a very long name.
+    let mut portable = filled(Appearance::Dark, DockTab::Details);
+    portable.run(commands::PROFILE_RENAME, json!({ "name": "A very long profile name ".repeat(4) }));
+    App::lock(&portable.controller).live.autostart_unsafe = true;
+    render(portable, window, &dir.join("window-long-profile.png"));
+    let mut portable = filled(Appearance::Dark, DockTab::Details);
+    App::lock(&portable.controller).live.autostart_unsafe = true;
+    portable.dialog = Some(Dialog::Settings);
+    render(portable, window, &dir.join("dialog-settings-portable.png"));
     let downloading = filled(Appearance::Dark, DockTab::Details);
     App::lock(&downloading.controller).live.update = UpdateState::Downloading { release: newer_release(), done: 1_800_000, total: 5_000_000 };
     render(downloading, window, &dir.join("window-update-downloading.png"));

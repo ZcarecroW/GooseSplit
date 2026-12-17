@@ -84,7 +84,8 @@ fn frame(ctx: &egui::Context, t: &Tokens, id: &'static str, title: &str, width: 
 }
 
 /// A dialog's footer: buttons at the end, the primary one last. Returns the index of the
-/// clicked button. Enter clicks the primary button when `enter` is set and it is enabled.
+/// clicked button. Enter clicks the primary button when `enter` is set and it is enabled, unless
+/// the focus is on another control: there Enter presses that one, and nothing else.
 fn footer(ui: &mut Ui, t: &Tokens, buttons: &[(&str, Variant, bool)], enter: bool) -> Option<usize> {
     ui.add_space(t.space.item);
     let mut clicked = None;
@@ -98,7 +99,9 @@ fn footer(ui: &mut Ui, t: &Tokens, buttons: &[(&str, Variant, bool)], enter: boo
             });
         }
     });
-    if clicked.is_none() && enter && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+    let main_field = ui.data(|data| data.get_temp::<egui::Id>(main_field_key()));
+    let elsewhere = ui.memory(|memory| memory.focused()).is_some_and(|focused| Some(focused) != main_field);
+    if clicked.is_none() && enter && !elsewhere && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
         clicked = buttons.iter().position(|(_, variant, enabled)| *variant == Variant::Primary && *enabled);
     }
     clicked
@@ -128,6 +131,7 @@ fn pick_row(ui: &mut Ui, t: &Tokens, c: &Controller, row: &PickRow<'_>) -> egui:
         (false, false) => egui::Color32::TRANSPARENT,
     };
     ui.painter().rect_filled(rect, t.radius.control, fill);
+    widgets::row_focus_ring(ui, &response, rect, t);
     let icon_center = egui::pos2(rect.left() + t.space.item + t.size.icon_lg / 2.0, rect.center().y);
     let icon = egui::Rect::from_center_size(icon_center, vec2(t.size.icon_lg, t.size.icon_lg));
     paint_app_icon(ui, c, row.exe, Icon::Window, icon, t);
@@ -224,7 +228,7 @@ fn add_running(c: &mut Controller, ctx: &egui::Context, t: &Tokens, search: &mut
     let confirm = matches!(outcome, Outcome::Confirm) || double_clicked;
     if confirm && let Some(exe) = picked.as_ref() {
         let name = apps.as_ref().and_then(|apps| apps.iter().find(|app| &app.exe == exe)).map(|app| app.name.clone()).unwrap_or_default();
-        c.run(commands::RULE_ADD, json!({ "kind": "exe", "target": exe, "name": name }));
+        c.run(commands::RULE_ADD, json!({ "kind": "exe", "target": exe.to_string_lossy(), "name": name }));
         return false;
     }
     matches!(outcome, Outcome::Open)
@@ -278,15 +282,15 @@ fn add_store(c: &mut Controller, ctx: &egui::Context, t: &Tokens, search: &mut S
 }
 
 /// A settings row: a switch, then what it does.
-fn setting_switch(ui: &mut Ui, t: &Tokens, on: bool, label: &str, note: &str) -> bool {
+fn setting_switch(ui: &mut Ui, t: &Tokens, enabled: bool, on: bool, label: &str, note: &str) -> bool {
     let mut clicked = false;
     ui.horizontal(|ui| {
-        clicked = widgets::switch(ui, on, label).clicked();
+        clicked = ui.add_enabled_ui(enabled, |ui| widgets::switch(ui, on, label)).inner.clicked();
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.label(label);
             if !note.is_empty() {
-                ui.label(RichText::new(note).size(t.font.caption).color(t.text.faint));
+                ui.add(egui::Label::new(RichText::new(note).size(t.font.caption).color(t.text.faint)).wrap());
             }
         });
     });
@@ -352,19 +356,25 @@ fn settings_body(
         }
 
         heading(ui, t, tr("Start"));
+        let unsafe_here = c.live.autostart_unsafe;
         let note = match c.live.autostart {
+            _ if unsafe_here => tr(
+                "Not possible for this copy: any program could replace it in this folder and would then be started with administrator rights. Use the installer instead.",
+            ),
             Some(exists) if exists != settings.autostart => tr("The Windows task for this is out of step; switch it off and on again."),
             _ => tr("Starts with administrator rights at sign-in, without a Windows prompt."),
         };
-        if setting_switch(ui, t, settings.autostart, tr("Start with Windows"), note) {
+        // Switching it off is always possible.
+        if setting_switch(ui, t, !unsafe_here || settings.autostart, settings.autostart, tr("Start with Windows"), note) {
             c.run(commands::SETTINGS_SET_AUTOSTART, Value::Null);
         }
         if setting_switch(
             ui,
             t,
+            settings.autostart,
             settings.start_minimized,
             tr("Start in the notification area"),
-            tr("The window stays hidden until you open it from the icon."),
+            tr("When it starts with Windows, the window stays hidden until you open it from the icon."),
         ) {
             c.run(commands::SETTINGS_SET_START_MINIMIZED, Value::Null);
         }
@@ -450,7 +460,7 @@ fn update_summary(c: &Controller, mode: UpdateMode) -> (Option<Tone>, String) {
         UpdateState::Unknown => (None, tr("Looks for new versions a minute after the start").to_owned()),
         UpdateState::Checking => (None, tr("Looking for new versions…").to_owned()),
         UpdateState::UpToDate(when) => {
-            let when = chrono::DateTime::<chrono::Local>::from(*when).format("%H:%M").to_string();
+            let when = crate::dock::local_time(*when, "%H:%M");
             (Some(Tone::Good), trf("GooseSplit {version} is the newest version (looked at {when})", &[("version", &VERSION), ("when", &when)]))
         }
         UpdateState::Available(release) => (Some(Tone::Info), trf("GooseSplit {version} is available", &[("version", &release.version)])),
@@ -559,6 +569,11 @@ fn about(app: &mut App, ctx: &egui::Context, t: &Tokens) -> bool {
     matches!(outcome, Outcome::Open)
 }
 
+/// Where a dialog's main text field leaves its id for [`footer`].
+fn main_field_key() -> egui::Id {
+    egui::Id::unique("dialog-main-field")
+}
+
 /// Keeps the keyboard in a dialog's main field: it takes the focus whenever nothing else has it,
 /// so the user can type at once and after clicking a row.
 trait FocusOnce {
@@ -567,6 +582,7 @@ trait FocusOnce {
 
 impl FocusOnce for egui::Response {
     fn request_focus_once(self, ui: &Ui) {
+        ui.data_mut(|data| data.insert_temp(main_field_key(), self.id));
         if ui.memory(|memory| memory.focused().is_none()) {
             self.request_focus();
         }

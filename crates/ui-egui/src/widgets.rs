@@ -33,7 +33,8 @@ pub enum Variant {
     Danger,
 }
 
-fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: CornerRadius, tokens: &Tokens) {
+/// Shows that a control has the keyboard focus.
+pub(crate) fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: CornerRadius, tokens: &Tokens) {
     if response.has_focus() {
         ui.painter().rect_stroke(rect.expand(FOCUS), radius, Stroke::new(FOCUS, tokens.line.focus), egui::StrokeKind::Outside);
     }
@@ -87,12 +88,22 @@ pub fn button_at_least(ui: &mut Ui, label: &str, variant: Variant, least_width: 
     response
 }
 
+/// The focus ring of a row that fills its list's width: inside the row, where no neighbour covers it.
+pub(crate) fn row_focus_ring(ui: &Ui, response: &Response, rect: Rect, tokens: &Tokens) {
+    focus_ring(ui, response, rect.shrink(2.0 * FOCUS), CornerRadius::ZERO, tokens);
+}
+
 /// A pill-shaped push button with an icon before its label.
 pub fn button_with_icon(ui: &mut Ui, icon: Icon, label: &str, variant: Variant) -> Response {
+    button_with_icon_at_most(ui, icon, label, variant, f32::INFINITY)
+}
+
+/// The same with room for at most `text_width` points of text: for names the user chose.
+pub fn button_with_icon_at_most(ui: &mut Ui, icon: Icon, label: &str, variant: Variant, text_width: f32) -> Response {
     let tokens = Tokens::get(ui.ctx());
     let enabled = ui.is_enabled();
     let font = FontId::new(tokens.font.label, egui::FontFamily::Proportional);
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, tokens.text.normal);
+    let galley = elided(ui, label, font, tokens.text.normal, text_width);
     let icon_size = tokens.size.icon_sm;
     let size = vec2(galley.size().x + icon_size + tokens.space.inline + 2.0 * BUTTON_PAD, tokens.size.control_md);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());

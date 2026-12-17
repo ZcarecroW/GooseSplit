@@ -36,6 +36,8 @@ const FRAMES_BEFORE_HIDING: u8 = 2;
 const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Below this window width the toolbar's add buttons show icons only.
 const TOOLBAR_COMPACT_BELOW: f32 = 1080.0;
+/// Longest profile name on the toolbar's button, in points; a longer one is cut with an ellipsis.
+const PROFILE_NAME_WIDTH: f32 = 150.0;
 /// Below this window width the dock is hidden to leave room for the rules.
 const DOCK_HIDDEN_BELOW: f32 = 760.0;
 /// The shortest time between two frame starts, about 120 a second. egui's animations (hover
@@ -161,8 +163,12 @@ pub struct Services {
     pub hide: Option<Box<dyn Fn()>>,
     /// Set from outside the window (the notification-area menu) to ask the app to quit.
     pub quit_requested: Option<Arc<AtomicBool>>,
-    /// Told whenever the main switch changes, to keep the notification-area menu's check mark right.
-    pub enabled_changed: Option<Box<dyn Fn(bool)>>,
+    /// Told in every frame whether the main switch is on, to keep the notification-area menu's
+    /// check mark right (a click flips that mark on its own, whatever comes of it).
+    pub show_enabled: Option<Box<dyn Fn(bool)>>,
+    /// Whether the window is on screen or minimized, not hidden in the notification area. A
+    /// hidden window may still run frames.
+    pub window_shown: Option<Box<dyn Fn() -> bool>>,
 }
 
 struct Toast {
@@ -186,17 +192,20 @@ pub struct App {
     frames: u8,
     /// The window is really closing, not hiding.
     quitting: bool,
-    /// The main switch as `Services::enabled_changed` last heard it.
-    told_enabled: Option<bool>,
     /// When the connections tab last asked for fresh data (egui time).
     pub(crate) connections_asked: f64,
-    /// What the firewall tab's report was made for: (programs, direct adapter).
-    pub(crate) firewall_for: Option<(usize, Option<u32>)>,
     /// When the process started: the first frame logs how long the window took.
     pub started: Option<Instant>,
     frame_pacing: Frames,
-    /// The rule name field's text while it has focus (see `dock::rule_details`).
-    pub(crate) name_draft: Option<String>,
+    pub(crate) name_draft: Option<NameDraft>,
+}
+
+/// The rule name field's text while it has focus (see `dock::rule_details`).
+pub(crate) struct NameDraft {
+    pub(crate) text: String,
+    /// The rule's name when the text was last in step with it. Another name now means that it
+    /// was changed elsewhere (undo, the CLI), and the text gives way to it.
+    pub(crate) saved: String,
 }
 
 impl App {
@@ -223,9 +232,7 @@ impl App {
             start_hidden: false,
             frames: 0,
             quitting: false,
-            told_enabled: None,
             connections_asked: f64::NEG_INFINITY,
-            firewall_for: None,
             started: None,
             frame_pacing: Frames::new(),
             name_draft: None,
@@ -280,7 +287,7 @@ impl App {
         ctx.request_repaint_after(HEARTBEAT);
         let controller = self.controller.clone();
         let mut c = Self::lock(&controller);
-        c.window_visible = true;
+        c.window_visible = self.services.window_shown.as_ref().is_none_or(|shown| shown());
         c.tick();
         for (exe, pixels, icon) in c.live.icons.drain(..) {
             icons::store_app_icon(ctx, &exe, pixels, icon.as_ref());
@@ -291,11 +298,8 @@ impl App {
             self.toasts.retain(|toast| toast.message != message);
             self.toasts.push(Toast { message, error, expires_at: now + TOAST_SECONDS });
         }
-        if self.told_enabled != Some(c.enabled()) {
-            self.told_enabled = Some(c.enabled());
-            if let Some(tell) = &self.services.enabled_changed {
-                tell(c.enabled());
-            }
+        if let Some(show) = &self.services.show_enabled {
+            show(c.enabled());
         }
         // A typing run ends when its field loses focus, however that happened (a click elsewhere,
         // a tab switch that stops drawing it); Escape takes the whole run back.
@@ -450,7 +454,8 @@ impl App {
         ui.label(RichText::new(tr("Profile")).size(t.font.label).color(t.text.muted));
         let active = c.session.document().active;
         let name = c.session.document().active_profile().name.clone();
-        let response = widgets::button_with_icon(ui, Icon::Layers, &name, Variant::Secondary).on_hover_text(tr("Switch profile"));
+        let response = widgets::button_with_icon_at_most(ui, Icon::Layers, &name, Variant::Secondary, PROFILE_NAME_WIDTH)
+            .on_hover_text(format!("{name}\n{}", tr("Switch profile")));
         let profiles: Vec<(u64, String, usize)> =
             c.session.document().profiles.iter().map(|profile| (profile.id.0, profile.name.clone(), profile.rules.len())).collect();
         let ctx = ui.ctx().clone();
@@ -572,7 +577,7 @@ fn attention(c: &Controller) -> Option<Notice> {
         ));
     }
     if let Loadable::Ready(firewall) = &c.live.firewall {
-        let blocked = firewall.blocked().len();
+        let blocked = firewall.blocked_by_rules();
         if blocked > 0 && c.enabled() {
             let text = trn(
                 "Windows Firewall blocks {n} excluded program on the direct connection.",
@@ -608,7 +613,11 @@ fn update_notice(c: &Controller) -> Option<Notice> {
         }
         UpdateState::Ready { .. } => (
             Tone::Info,
-            trf("GooseSplit {version} is ready. It installs when you close the window.", &[("version", &version)]),
+            if c.installs_by_itself() {
+                trf("GooseSplit {version} is ready. It installs when you close the window.", &[("version", &version)])
+            } else {
+                trf("GooseSplit {version} is ready to install.", &[("version", &version)])
+            },
             vec![("Install now", Attention::InstallUpdate)],
         ),
         UpdateState::Installing(_) => {

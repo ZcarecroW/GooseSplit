@@ -12,7 +12,7 @@ use goosesplit_winsys::connections::Proto;
 use goosesplit_winsys::firewall::Profile;
 use serde_json::json;
 
-use crate::app::{App, DockTab};
+use crate::app::{App, DockTab, NameDraft};
 use crate::backend::{FirewallView, Loadable};
 use crate::controller::Controller;
 use crate::i18n::{tr, trf, trn};
@@ -47,7 +47,7 @@ pub fn show(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
             match app.ui.dock_tab {
                 DockTab::Details => details(app, c, ui, t),
                 DockTab::Connections => connections(app, c, ui, t),
-                DockTab::Firewall => firewall(app, c, ui, t),
+                DockTab::Firewall => firewall(c, ui, t),
                 DockTab::Log => log(c, ui, t),
             }
         });
@@ -104,19 +104,21 @@ fn rule_details(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens, rule
         // as it is now (changed by undo, the CLI or another rule being selected). The id belongs
         // to the rule, so selecting another rule ends the typing run.
         let id = ui.make_persistent_id(("rule-name", rule.id.0));
-        if !ui.memory(|memory| memory.has_focus(id)) {
+        if !ui.memory(|memory| memory.has_focus(id)) || app.name_draft.as_ref().is_some_and(|draft| draft.saved != rule.name) {
             app.name_draft = None;
         }
-        let name = app.name_draft.get_or_insert_with(|| rule.name.clone());
-        let response = widgets::text_field(ui, id, name, label, false, f32::INFINITY);
+        let draft = app.name_draft.get_or_insert_with(|| NameDraft { text: rule.name.clone(), saved: rule.name.clone() });
+        let response = widgets::text_field(ui, id, &mut draft.text, label, false, f32::INFINITY);
         // One typing run is one undo step, saved as typed. `App::step` ends it when the field
         // loses focus; Escape takes it back.
         if response.has_focus() && c.typing != Some(id) {
             c.begin_typing(id);
         }
         // An empty name is not saved, but stays in the field while the new one is typed.
-        if response.changed() && !name.trim().is_empty() && *name != rule.name {
-            c.run(commands::RULE_RENAME, json!({ "id": rule.id.0, "name": name }));
+        if response.changed() && !draft.text.trim().is_empty() && draft.text != rule.name {
+            c.run(commands::RULE_RENAME, json!({ "id": rule.id.0, "name": draft.text }));
+            // The engine tidies names (spaces at the ends): remember what it made of this one.
+            draft.saved = c.session.document().rule(rule.id).map_or_else(String::new, |rule| rule.name.clone());
         }
     });
     widgets::property_row(ui, tr("Type"), |ui, _| {
@@ -239,21 +241,16 @@ fn profile_name(profile: Profile) -> &'static str {
     }
 }
 
-fn firewall(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
-    // Ask again when the programs or the direct adapter changed since the report was made.
-    let programs: usize = c.live.resolved.values().map(|resolved| resolved.exes.len()).sum();
-    let subject = (programs, c.live.status.internet.as_ref().map(|adapter| adapter.if_index));
-    if app.firewall_for != Some(subject) {
-        app.firewall_for = Some(subject);
-        c.backend.load_firewall(&mut c.live);
-    }
+/// The report is made by [`Controller::check_firewall`], on its own whenever the programs or the
+/// direct adapter change.
+fn firewall(c: &mut Controller, ui: &mut Ui, t: &Tokens) {
     ui.label(muted(
         tr("An excluded app leaves through your normal network adapter, so Windows Firewall judges it by the rules for that network."),
         t,
     ));
     ui.horizontal(|ui| {
         if widgets::button_with_icon(ui, Icon::Refresh, tr("Check again"), Variant::Secondary).clicked() {
-            c.backend.load_firewall(&mut c.live);
+            c.check_firewall();
         }
     });
     let view = match &c.live.firewall {
@@ -348,7 +345,13 @@ fn log(c: &Controller, ui: &mut Ui, t: &Tokens) {
     }
 }
 
+/// A moment in local time, by a `strftime` format.
+pub(crate) fn local_time(time: std::time::SystemTime, format: &str) -> String {
+    jiff::Timestamp::try_from(time)
+        .map_or_else(|_| String::new(), |time| time.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime(format).to_string())
+}
+
 /// The local time of day of a log line, as `HH:MM:SS`.
 fn clock(time: std::time::SystemTime) -> String {
-    chrono::DateTime::<chrono::Local>::from(time).format("%H:%M:%S").to_string()
+    local_time(time, "%H:%M:%S")
 }

@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 
 use goosesplit_core::{Rule, RuleId, RuleKind};
 
-use crate::apps;
+use crate::apps::{self, FoundExes};
+
+/// Said of a rule whose folder holds more than is searched.
+const INCOMPLETE: &str = "Only part of it is covered: too many files or subfolders. Add its subfolders as rules of their own.";
 
 /// What a rule stands for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,13 +44,13 @@ fn resolve_one(rule: &Rule) -> Resolved {
             if !folder.is_dir() {
                 (Vec::new(), Some("The folder was not found.".to_owned()))
             } else {
-                let exes = apps::exes_in(folder);
-                let problem = exes.is_empty().then(|| "The folder contains no programs.".to_owned());
-                (exes, problem)
+                let FoundExes { exes, complete } = apps::exes_in(folder);
+                let problem = if !complete { Some(INCOMPLETE) } else { exes.is_empty().then_some("The folder contains no programs.") };
+                (exes, problem.map(str::to_owned))
             }
         }
         RuleKind::StoreApp => match apps::store_app(&rule.target) {
-            Some(app) => (app.exes, None),
+            Some(app) => (app.exes, (!app.complete).then(|| "Only part of the app's programs is covered: it has too many.".to_owned())),
             None => (Vec::new(), Some("The app is not installed.".to_owned())),
         },
     };

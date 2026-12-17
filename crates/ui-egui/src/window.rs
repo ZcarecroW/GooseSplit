@@ -111,6 +111,7 @@ fn caption_button(ui: &mut Ui, button: Caption, height: f32) -> Response {
             "Close"
         }
     };
+    crate::widgets::row_focus_ring(ui, &response, rect, &tokens);
     let label = crate::i18n::tr(label);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     response.on_hover_text(label)

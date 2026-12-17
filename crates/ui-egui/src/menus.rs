@@ -199,12 +199,20 @@ pub fn invoke(app: &mut App, c: &mut Controller, ctx: &egui::Context, id: &str) 
 }
 
 fn add_rule(c: &mut Controller, kind: RuleKind, path: &std::path::Path) {
-    c.run(commands::RULE_ADD, json!({ "kind": kind.as_str(), "target": path }));
+    c.run(commands::RULE_ADD, json!({ "kind": kind.as_str(), "target": path.to_string_lossy() }));
 }
 
 fn import(app: &mut App, c: &mut Controller, ctx: &egui::Context) {
     let Some(path) = app.services.pick_import.as_ref().and_then(|pick| pick()) else { return };
-    match std::fs::read_to_string(&path) {
+    // A file far too large is refused before it is read.
+    let read = std::fs::metadata(&path).and_then(|metadata| {
+        if metadata.len() > goosesplit_core::MAX_FILE_BYTES as u64 {
+            Err(std::io::ErrorKind::FileTooLarge.into())
+        } else {
+            std::fs::read_to_string(&path)
+        }
+    });
+    match read {
         Ok(text) => {
             if c.run(commands::CONFIG_IMPORT, json!({ "text": text })).is_some() {
                 app.toast(ctx, tr("Configuration imported. Undo brings the previous one back."), false);
@@ -218,7 +226,7 @@ fn export(app: &mut App, c: &mut Controller, ctx: &egui::Context) {
     let suggested = format!("goosesplit.{FILE_EXTENSION}");
     let Some(path) = app.services.pick_export.as_ref().and_then(|pick| pick(&suggested)) else { return };
     let Some(text) = c.run(commands::CONFIG_EXPORT, Value::Null).and_then(|answer| answer["text"].as_str().map(str::to_owned)) else { return };
-    match crate::controller::write_atomic(&path, text.as_bytes()) {
+    match goosesplit_winsys::files::write_atomic(&path, text.as_bytes()) {
         Ok(()) => app.toast(ctx, tr("Configuration exported."), false),
         Err(error) => app.toast(ctx, format!("Couldn't save {}: {error}", path.display()), true),
     }

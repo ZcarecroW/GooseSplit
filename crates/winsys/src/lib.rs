@@ -3,6 +3,8 @@
 pub mod apps;
 pub mod autostart;
 pub mod connections;
+pub mod console;
+pub mod files;
 pub mod firewall;
 pub mod fonts;
 pub mod http;

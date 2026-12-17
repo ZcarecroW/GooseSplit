@@ -4,12 +4,23 @@ on:
   push:
     branches: [main]
   pull_request: {}
+  schedule:
+    # An advisory can appear for a dependency that has not changed.
+    - cron: "17 5 * * 1"
 
 permissions:
   contents: read
 
 jobs:
+  dependencies:
+    # Known vulnerabilities, abandoned or withdrawn crates, licences, sources (deny.toml).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+
   gate:
+    if: github.event_name != 'schedule'
     # GooseSplit is a Windows program; there is nothing to build elsewhere.
     runs-on: windows-latest
     steps:

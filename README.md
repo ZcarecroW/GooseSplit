@@ -14,7 +14,7 @@ Split tunneling for Windows: pick the apps whose traffic should go **around** yo
 - **See what happens**: per rule whether it is active and with how many processes, the open connections of excluded apps and which adapter they use, and a log.
 - **Test connection** asks a public service for your address twice: from the app (inside the VPN) and from a helper program that is always excluded. Two different addresses prove the split works end to end.
 - **Firewall check**: tells you which excluded programs Windows Firewall would block on your normal connection, and exactly which rule to create (see below).
-- Runs in the **notification area**; can start with Windows without a UAC prompt.
+- Runs in the **notification area**; can start with Windows without a UAC prompt (only the installed copy, see below).
 - **Updates itself** from this project's releases, automatically or when you say so (see below).
 - Everything is also available without the window: `goosesplit-cli`.
 
@@ -39,7 +39,7 @@ Java and .NET programs (JDownloader, Minecraft launchers and many others) open o
 Download from the [releases page](https://github.com/ZcarecroW/GooseSplit/releases):
 
 - **`goosesplit-<version>-windows-x64.msi`**: installs to `Program Files\GooseSplit` with a Start menu entry. Its one page offers a desktop shortcut: ticked on a first install, kept as it was on an upgrade. For a silent install, `msiexec /i <msi> /qn DESKTOPSHORTCUT=1` (or `0`).
-- **`goosesplit-<version>-windows-x64-portable.zip`**: unpack anywhere and run `goosesplit.exe`.
+- **`goosesplit-<version>-windows-x64-portable.zip`**: unpack anywhere and run `goosesplit.exe`. The portable copy cannot start with Windows: the task for that runs with administrator rights, and in an ordinary folder any program could put another file in its place.
 
 The files are **not code-signed**, so Windows SmartScreen warns on first start ("More info", then "Run anyway"). `SHA256SUMS.txt` in the release lists the checksums.
 
@@ -92,7 +92,11 @@ goosesplit --quit                        # ask the running app to close in an or
 
 The desktop app picks up configuration changes made by the CLI within a few seconds, also while it sits in the notification area. `goosesplit-cli run` and the desktop app cannot run at the same time. `run` handles program rules only; folder and Store-app rules are resolved by the desktop app.
 
+`run` stops in an orderly way on Ctrl+C or when its console window is closed. `driver install` and `driver remove` wait for the result and report it.
+
 ## What you should know
+
+- **A folder rule looks 16 folders deep and takes at most 2000 programs.** A folder with more is marked in the list; use rules for the folders inside it.
 
 - **Any program that binds to the physical adapter on purpose can leave the VPN** while apps are excluded on a Windows VPN client connection, not only the apps on your list. This follows from clearing the "ignore default routes" flag described above. Ordinary programs do not do this.
 - **DNS lookups of excluded apps still go through the VPN's DNS server.** Windows resolves names in a shared service, not in the app. An app with its own DNS-over-HTTPS (most browsers) resolves directly. An app that asks a DNS server itself on port 53 gets no answer: GooseVPN blocks port 53 outside the VPN.

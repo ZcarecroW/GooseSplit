@@ -26,9 +26,29 @@ pub fn is_enabled() -> bool {
     schtasks().args(["/Query", "/TN", TASK_NAME]).output().is_ok_and(|output| output.status.success())
 }
 
+/// Whether `exe` lies under Program Files, where only administrators can change it.
+///
+/// The logon task starts the program with administrator rights and without asking. From a folder
+/// any program can write to (a portable copy on the desktop, say), that would hand those rights to
+/// whatever replaced the file.
+pub fn is_protected(exe: &Path) -> bool {
+    crate::update::program_files().is_some_and(|folder| is_under(exe, &folder))
+}
+
+fn is_under(file: &Path, folder: &Path) -> bool {
+    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    let (file, folder) = (lower(file), lower(folder));
+    // `..` could lead out of the folder again.
+    file.starts_with(folder) && !file.components().any(|part| part == std::path::Component::ParentDir)
+}
+
 /// Registers (or replaces) the logon task: at logon of the current user, run `exe` with `args`, elevated as far as the
 /// user's account allows, without a UAC prompt. Needs an elevated process; on failure returns what `schtasks` reported.
+/// Refuses a program that is not protected (see [`is_protected`]).
 pub fn enable(exe: &Path, args: &str) -> Result<(), String> {
+    if !is_protected(exe) {
+        return Err("this copy is not in Program Files, so any program could replace it and be started with administrator rights. Install GooseSplit with its installer to start it with Windows.".to_owned());
+    }
     let user = current_user().ok_or("cannot determine the current user name")?;
     let definition = TaskFile::create(&task_xml(&user, &exe.to_string_lossy(), args))?;
     let output = schtasks()
@@ -285,6 +305,15 @@ mod tests {
             assert!(lines.contains(&format!("trigger=9 {user}").as_str()));
             assert!(lines.contains(&"runlevel=1 logon=3"));
             assert!(lines.contains(&"settings=2 False False PT0S True True 4"));
+        }
+    }
+
+    #[test]
+    fn only_a_program_under_program_files_is_protected() {
+        let folder = Path::new(r"C:\Program Files");
+        assert!(is_under(Path::new(r"c:\program files\GooseSplit\goosesplit.exe"), folder));
+        for outside in [r"C:\Program Files Fake\goosesplit.exe", r"D:\Program Files\goosesplit.exe", r"C:\Program Files\..\Users\x\goosesplit.exe"] {
+            assert!(!is_under(Path::new(outside), folder), "{outside}");
         }
     }
 

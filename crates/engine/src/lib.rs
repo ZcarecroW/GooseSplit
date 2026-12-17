@@ -163,8 +163,14 @@ impl Session {
         self.history.in_gesture()
     }
 
+    /// Whether there is something to undo, the changes of an open gesture included.
     pub fn can_undo(&self) -> bool {
-        self.history.can_undo()
+        self.history.can_undo() || self.gesture_changed()
+    }
+
+    /// Whether a gesture is open that has changed the document so far.
+    pub fn gesture_changed(&self) -> bool {
+        self.history.gesture_changed(&self.document)
     }
 
     pub fn can_redo(&self) -> bool {

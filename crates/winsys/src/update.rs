@@ -181,14 +181,19 @@ pub fn check(current: &str) -> Result<Release, String> {
 /// (or one run from anywhere else). Only an installed copy updates itself.
 pub fn installed_folder() -> Option<PathBuf> {
     let folder = std::env::current_exe().ok()?.parent()?.to_owned();
+    let expected = program_files()?.join(APP_FOLDER);
+    folder.as_os_str().eq_ignore_ascii_case(expected.as_os_str()).then_some(folder)
+}
+
+/// The Program Files folder, where only administrators can write.
+pub(crate) fn program_files() -> Option<PathBuf> {
     // SAFETY: a known folder id and no token; the returned string is freed below.
     let path = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) }.ok()?;
     // SAFETY: Windows returned a valid NUL-terminated string.
     let program_files = unsafe { path.to_string() }.ok();
     // SAFETY: the string was allocated by the call above and is freed once.
     unsafe { CoTaskMemFree(Some(path.0 as *const c_void)) };
-    let expected = PathBuf::from(program_files?).join(APP_FOLDER);
-    folder.as_os_str().eq_ignore_ascii_case(expected.as_os_str()).then_some(folder)
+    program_files.map(PathBuf::from)
 }
 
 /// Writes through to a file and hashes what passes.

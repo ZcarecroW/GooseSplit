@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use goosesplit_ui_egui::{APP_ID, APP_NAME, App, Backend, Controller, FILE_EXTENSION, Services, icons, window};
 use goosesplit_winsys::update;
@@ -29,7 +29,9 @@ const QUIT_SIGNAL: &str = r"Global\dev.zcarecrow.goosesplit.quit";
 const INSTANCE: &str = r"Global\dev.zcarecrow.goosesplit";
 /// How long `--quit` waits for the running app to be gone.
 const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
-/// The log file is started afresh when it has grown past this.
+/// How long a request from outside a frame waits for the controller.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The log file is put aside (as `goosesplit.old.log`) and a new one begun when it has grown past this.
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
 /// How often the controller is looked after while the window is hidden and draws no frames.
 const HIDDEN_TICK: std::time::Duration = std::time::Duration::from_secs(3);
@@ -179,7 +181,11 @@ fn main() -> ExitCode {
             let mut services = services(&creator_hwnd, &creator_quit, made.is_some());
             if let Some(tray) = &made {
                 let check = tray.toggle.clone();
-                services.enabled_changed = Some(Box::new(move |enabled| check.set_checked(enabled)));
+                services.show_enabled = Some(Box::new(move |enabled| {
+                    if check.is_checked() != enabled {
+                        check.set_checked(enabled);
+                    }
+                }));
             }
             *tray_slot.borrow_mut() = made;
             let mut app = App::new(cc, shared, services);
@@ -269,6 +275,22 @@ fn apply_update(installer: &Path, minimized: bool) -> ExitCode {
     }
 }
 
+/// The controller, for a request that does not come from a frame. The upkeep of a hidden window
+/// holds it for a moment every few seconds: that is waited for. `None` when it stays busy, which
+/// means that a file dialog is open on this same thread: waiting longer would never end.
+fn lock_soon(controller: &Mutex<Controller>) -> Option<MutexGuard<'_, Controller>> {
+    let started = std::time::Instant::now();
+    loop {
+        match controller.try_lock() {
+            Ok(guard) => return Some(guard),
+            // A panic elsewhere while it was locked leaves plain data.
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(TryLockError::WouldBlock) => return None,
+        }
+    }
+}
+
 /// Windows is ending the session, an installer wants the app closed, or the update helper waits
 /// for it: release the driver and leave at once. There is no time for the window's own way out,
 /// and a hidden window has none.
@@ -276,7 +298,7 @@ fn end_now(controller: &Arc<Mutex<Controller>>) -> ! {
     log::info!("goosesplit: asked to end while hidden or by Windows; releasing the driver");
     // Busy only while a file dialog is open on this same thread; then the driver stays as it is
     // and the next start resets it.
-    if let Ok(mut controller) = controller.try_lock() {
+    if let Some(mut controller) = lock_soon(controller) {
         controller.shutdown();
     }
     log::info!("goosesplit: the driver is released, exiting");
@@ -291,14 +313,16 @@ fn tick_while_hidden(controller: Arc<Mutex<Controller>>, hwnd: Arc<AtomicIsize>)
         loop {
             std::thread::sleep(HIDDEN_TICK);
             let Some(window) = window_of(&hwnd).filter(|window| !window.is_visible()) else { continue };
-            let restart = match controller.try_lock() {
-                Ok(mut controller) => {
-                    controller.window_visible = false;
-                    controller.tick();
-                    controller.restart_requested()
+            let restart = lock_soon(&controller).is_some_and(|mut controller| {
+                // Opened while this thread waited: its frames do the upkeep now, and an update
+                // must not close it.
+                if window.is_visible() {
+                    return false;
                 }
-                Err(_) => false,
-            };
+                controller.window_visible = false;
+                controller.tick();
+                controller.restart_requested()
+            });
             // The update helper waits for the app to close. A hidden window draws no frame to
             // close in, so it is asked the way Windows asks it (see `end_now`).
             if restart {
@@ -326,7 +350,7 @@ fn window_of(hwnd: &AtomicIsize) -> Option<Window> {
 
 fn services(hwnd: &Arc<AtomicIsize>, quit: &Arc<AtomicBool>, has_tray: bool) -> Services {
     let pick = |name: &'static str, extensions: &'static [&'static str]| rfd::FileDialog::new().add_filter(name, extensions);
-    let hide_hwnd = hwnd.clone();
+    let (hide_hwnd, shown_hwnd) = (hwnd.clone(), hwnd.clone());
     Services {
         pick_program: Some(Box::new(move || pick("Programs", &["exe"]).set_title("Choose a program that goes around the VPN").pick_file())),
         pick_folder: Some(Box::new(|| rfd::FileDialog::new().set_title("Choose a folder whose programs go around the VPN").pick_folder())),
@@ -347,7 +371,8 @@ fn services(hwnd: &Arc<AtomicIsize>, quit: &Arc<AtomicBool>, has_tray: bool) -> 
             })
         }),
         quit_requested: Some(quit.clone()),
-        enabled_changed: None,
+        show_enabled: None,
+        window_shown: Some(Box::new(move || window_of(&shown_hwnd).is_none_or(Window::is_visible))),
     }
 }
 
@@ -390,8 +415,9 @@ impl Tray {
         MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| match event.id.0.as_str() {
             MENU_OPEN => menu_show(),
             MENU_TOGGLE => {
-                // Busy only while a file dialog is open; then the click is dropped.
-                if let Ok(mut controller) = menu_controller.try_lock() {
+                // Busy only while a file dialog is open; then the click is dropped, and the next
+                // frame puts the menu's check mark right again.
+                if let Some(mut controller) = lock_soon(&menu_controller) {
                     controller.toggle_enabled();
                 }
                 menu_ctx.request_repaint();
@@ -414,7 +440,39 @@ impl Tray {
 
 /// Logs to `%LOCALAPPDATA%\GooseSplit\goosesplit.log`: a release build has no console.
 fn init_logging() {
-    struct FileLog(Mutex<Option<std::fs::File>>);
+    /// The log file, with how much is in it.
+    struct Open {
+        path: PathBuf,
+        file: std::fs::File,
+        bytes: u64,
+    }
+    impl Open {
+        fn at(path: PathBuf) -> Option<Self> {
+            let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
+            let bytes = file.metadata().map_or(0, |metadata| metadata.len());
+            Some(Self { path, file, bytes })
+        }
+        /// Puts a full log aside and begins a new one; where that fails, empties it.
+        fn rotate(&mut self) {
+            if std::fs::rename(&self.path, self.path.with_extension("old.log")).is_ok()
+                && let Some(fresh) = Self::at(self.path.clone())
+            {
+                *self = fresh;
+            } else {
+                let _ = self.file.set_len(0);
+                self.bytes = 0;
+            }
+        }
+        fn write(&mut self, line: &str) {
+            if self.bytes > MAX_LOG_BYTES {
+                self.rotate();
+            }
+            if self.file.write_all(line.as_bytes()).is_ok() {
+                self.bytes += line.len() as u64;
+            }
+        }
+    }
+    struct FileLog(Mutex<Option<Open>>);
     impl log::Log for FileLog {
         fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
             metadata.level() <= log::Level::Info
@@ -435,16 +493,14 @@ fn init_logging() {
             if let Ok(mut file) = self.0.lock()
                 && let Some(file) = file.as_mut()
             {
-                let _ = file.write_all(line.as_bytes());
+                file.write(&line);
             }
         }
         fn flush(&self) {}
     }
     let file = std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join(APP_NAME)).and_then(|folder| {
         std::fs::create_dir_all(&folder).ok()?;
-        let path = folder.join("goosesplit.log");
-        let grown = std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > MAX_LOG_BYTES);
-        std::fs::OpenOptions::new().create(true).append(!grown).write(true).truncate(grown).open(path).ok()
+        Open::at(folder.join("goosesplit.log"))
     });
     if log::set_boxed_logger(Box::new(FileLog(Mutex::new(file)))).is_ok() {
         log::set_max_level(log::LevelFilter::Info);

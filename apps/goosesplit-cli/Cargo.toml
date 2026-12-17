@@ -14,6 +14,7 @@ workspace = true
 goosesplit-core.workspace = true
 goosesplit-engine.workspace = true
 goosesplit-splitdrv.workspace = true
+goosesplit-winsys.workspace = true
 clap = { version = "4", features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true

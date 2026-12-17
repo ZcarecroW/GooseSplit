@@ -96,7 +96,7 @@ const CATALOG: &[CommandSpec] = &[
         has_selection,
         rule_set_enabled,
     )),
-    spec(RULE_RENAME, "Rename rule", &[], None, "{id?, name}", has_rules, rule_rename),
+    on_selection(spec(RULE_RENAME, "Rename rule", &[], None, "{id?, name} (default: the selection)", has_selection, rule_rename)),
     spec(SETTINGS_SET_TUNNEL, "Choose the VPN adapter", &[], None, "{adapter?} (none: find it automatically)", always, set_tunnel),
     spec(SETTINGS_SET_AUTOSTART, "Start with Windows", &[], None, "{enabled?} (none: toggle)", always, set_autostart),
     spec(SETTINGS_SET_START_MINIMIZED, "Start in the notification area", &[], None, "{enabled?} (none: toggle)", always, set_start_minimized),
@@ -138,10 +138,6 @@ fn can_undo(session: &Session) -> Result<(), &'static str> {
 
 fn can_redo(session: &Session) -> Result<(), &'static str> {
     if session.can_redo() { Ok(()) } else { Err("There is nothing to redo.") }
-}
-
-fn has_rules(session: &Session) -> Result<(), &'static str> {
-    if session.document().active_profile().rules.is_empty() { Err("The profile has no rules.") } else { Ok(()) }
 }
 
 fn has_selection(session: &Session) -> Result<(), &'static str> {

@@ -135,6 +135,7 @@ fn row(c: &Controller, ui: &mut Ui, t: &Tokens, rule: &Rule, selected: bool, act
     };
     ui.painter().rect_filled(rect, 0.0, fill);
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, t.hairline());
+    widgets::row_focus_ring(ui, &response, rect, t);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &rule.name));
     if response.clicked() {
         actions.push((commands::RULE_SELECT, json!({ "id": rule.id.0 })));

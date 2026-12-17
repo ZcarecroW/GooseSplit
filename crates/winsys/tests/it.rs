@@ -87,11 +87,11 @@ fn store_apps_work_from_several_threads() {
 fn exes_in_finds_cmd() {
     let started = Instant::now();
     let found = apps::exes_in(&system32());
-    println!("{} exes under {} in {:?}", found.len(), system32().display(), started.elapsed());
-    assert!(found.len() <= 2000);
-    assert!(found.is_sorted());
-    assert!(found.iter().any(|exe| exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe"))));
-    assert!(apps::exes_in(Path::new(r"C:\no\such\directory")).is_empty());
+    println!("{} exes under {} in {:?}", found.exes.len(), system32().display(), started.elapsed());
+    assert!(found.exes.len() <= 2000);
+    assert!(found.exes.is_sorted());
+    assert!(found.exes.iter().any(|exe| exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe"))));
+    assert!(apps::exes_in(Path::new(r"C:\no\such\directory")).exes.is_empty());
 }
 
 #[test]

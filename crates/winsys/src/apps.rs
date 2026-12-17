@@ -28,6 +28,10 @@ use crate::util::{ComGuard, from_wide, os_from_wide, wide, windows_dir};
 const ATTR_DIRECTORY: u32 = 0x10;
 /// `FILE_ATTRIBUTE_REPARSE_POINT`: junctions, symbolic links, cloud placeholders, app execution aliases.
 const ATTR_REPARSE_POINT: u32 = 0x400;
+/// How many folder levels below a folder rule's folder are searched.
+const FOLDER_DEPTH: usize = 16;
+/// Most programs one folder rule stands for.
+const FOLDER_PROGRAMS: usize = 2000;
 /// Upper bound on directory entries one executable search looks at, so that a huge tree cannot stall the caller.
 const MAX_ENTRIES_VISITED: usize = 200_000;
 /// Window class of the frame that hosts a packaged (UWP) app's window on behalf of the app's own process.
@@ -226,6 +230,17 @@ pub struct StoreApp {
     pub install_dir: PathBuf,
     /// Every `.exe` under `install_dir` (recursive, at most 6 levels deep, at most 500), as full paths, sorted.
     pub exes: Vec<PathBuf>,
+    /// Whether `exes` holds all of them: the search has limits.
+    pub complete: bool,
+}
+
+/// The programs found under a folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FoundExes {
+    /// Full paths, sorted.
+    pub exes: Vec<PathBuf>,
+    /// `false`: the search stopped at one of its limits, and there may be more.
+    pub complete: bool,
 }
 
 /// The packaged (MSIX/Store) apps of the current user: no frameworks, no resource packages, at least one executable.
@@ -260,7 +275,7 @@ fn store_app_of(package: &Package) -> Option<StoreApp> {
     if family_name.is_empty() || install_dir.as_os_str().is_empty() {
         return None;
     }
-    let exes = find_exes(&install_dir, 6, 500);
+    let FoundExes { exes, complete } = find_exes(&install_dir, 6, 500);
     if exes.is_empty() {
         return None;
     }
@@ -271,18 +286,20 @@ fn store_app_of(package: &Package) -> Option<StoreApp> {
         .filter(|name| !name.is_empty() && !name.to_ascii_lowercase().starts_with("ms-resource:"))
         .or_else(|| id.Name().ok().map(|name| name.to_string_lossy()))
         .unwrap_or_else(|| family_name.clone());
-    Some(StoreApp { family_name, display_name, install_dir, exes })
+    Some(StoreApp { family_name, display_name, install_dir, exes, complete })
 }
 
-/// Every `.exe` under `dir` (recursive, bounded: at most 8 levels deep, at most 2000 files, reparse points are not followed), sorted.
-pub fn exes_in(dir: &Path) -> Vec<PathBuf> {
-    find_exes(dir, 8, 2000)
+/// Every `.exe` under `dir` (recursive; reparse points are not followed), within limits: the
+/// result says whether one was reached.
+pub fn exes_in(dir: &Path) -> FoundExes {
+    find_exes(dir, FOLDER_DEPTH, FOLDER_PROGRAMS)
 }
 
 /// Breadth-first search for `.exe` files, so that a cut-off result holds the files nearest to `dir`.
 /// `max_depth` counts directory levels below `dir`; subdirectories that are reparse points are not entered.
-fn find_exes(dir: &Path, max_depth: usize, max_files: usize) -> Vec<PathBuf> {
+fn find_exes(dir: &Path, max_depth: usize, max_files: usize) -> FoundExes {
     let mut found = Vec::new();
+    let mut complete = true;
     let mut visited = 0usize;
     let mut queue = VecDeque::from([(dir.to_path_buf(), 0usize)]);
     'search: while let Some((current, depth)) = queue.pop_front() {
@@ -290,25 +307,31 @@ fn find_exes(dir: &Path, max_depth: usize, max_files: usize) -> Vec<PathBuf> {
         for entry in entries.flatten() {
             visited += 1;
             if visited > MAX_ENTRIES_VISITED {
+                complete = false;
                 break 'search;
             }
             // On Windows this comes from the directory listing itself and describes the entry, not a link's target.
             let Ok(metadata) = entry.metadata() else { continue };
             let attributes = metadata.file_attributes();
             if attributes & ATTR_DIRECTORY != 0 {
-                if attributes & ATTR_REPARSE_POINT == 0 && depth < max_depth {
-                    queue.push_back((entry.path(), depth + 1));
+                if attributes & ATTR_REPARSE_POINT == 0 {
+                    if depth < max_depth {
+                        queue.push_back((entry.path(), depth + 1));
+                    } else {
+                        complete = false;
+                    }
                 }
             } else if entry.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
-                found.push(entry.path());
                 if found.len() >= max_files {
+                    complete = false;
                     break 'search;
                 }
+                found.push(entry.path());
             }
         }
     }
     found.sort();
-    found
+    FoundExes { exes: found, complete }
 }
 
 /// The version-info FileDescription of an executable (in its first listed language), trimmed; `None` if absent or empty.

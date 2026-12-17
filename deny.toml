@@ -1,0 +1,39 @@
+# What `cargo deny check` accepts. CI runs it for every change and once a week: an advisory can
+# appear for a dependency that has not changed.
+
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+# Known vulnerabilities always fail. So does a dependency that nobody maintains any more, wherever
+# in the tree it is, and a version its authors have withdrawn.
+unmaintained = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Licences that may be part of a GPL-3.0 program.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+    "GPL-3.0-or-later",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

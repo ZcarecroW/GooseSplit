@@ -4,11 +4,13 @@
 //! The notification-area icon uses the same controller, so "turn split tunneling off" works
 //! while the window is hidden and no frame is drawn. Nothing in this file knows about egui.
 
+use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use goosesplit_core::UpdateMode;
+use goosesplit_core::{RuleId, UpdateMode};
 use goosesplit_engine::{Session, commands};
+use goosesplit_winsys::files::write_atomic;
 use goosesplit_winsys::update::Version;
 use serde_json::Value;
 
@@ -18,6 +20,13 @@ use crate::backend::{Backend, Live, UpdateState};
 const FIRST_UPDATE_CHECK: Duration = Duration::from_secs(60);
 /// Then one every this long.
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// A firewall report that names blocked programs is made again this often: the user may be adding
+/// the missing rules right now.
+const FIREWALL_AGAIN: Duration = Duration::from_secs(30);
+/// How often, and with what pause, reading the configuration is tried again at the start.
+const READ_TRIES: u32 = 10;
+const READ_PAUSE: Duration = Duration::from_millis(50);
 
 /// The one object that holds the app's state.
 pub struct Controller {
@@ -29,6 +38,9 @@ pub struct Controller {
     pub window_visible: bool,
     /// Where the configuration is saved. `None`: nowhere (tests, offscreen rendering).
     config: Option<PathBuf>,
+    /// The configuration file exists but could not be read. Until it can, nothing is written:
+    /// the rules in it are the user's, and this session does not know them.
+    unread: bool,
     /// The revision the backend and the file last saw.
     synced: Option<u64>,
     /// The autostart setting last handed to Windows: (start with Windows, start minimized).
@@ -37,6 +49,10 @@ pub struct Controller {
     written: Option<std::time::SystemTime>,
     /// When the file was last checked for a change made elsewhere.
     checked: Option<std::time::Instant>,
+    /// What the firewall was last asked about (the programs of the rules in effect, the direct
+    /// adapter), and when.
+    firewall_for: Option<(u64, Option<u32>)>,
+    firewall_at: Instant,
     /// When the next automatic update check is due.
     next_update_check: Instant,
     /// The user asked to install the available update.
@@ -61,10 +77,13 @@ impl Controller {
             live: Live::default(),
             window_visible: true,
             config: None,
+            unread: false,
             synced: None,
             autostart: None,
             written: None,
             checked: None,
+            firewall_for: None,
+            firewall_at: Instant::now(),
             next_update_check: Instant::now() + FIRST_UPDATE_CHECK,
             install_wanted: false,
             dismissed_update: None,
@@ -98,20 +117,35 @@ impl Controller {
     /// hands it to `backend`.
     pub fn open(config: PathBuf, backend: Backend) -> Self {
         let mut live = Live::default();
-        let session = match std::fs::read(&config) {
+        let mut unread = false;
+        let mut written = modified(&config);
+        let session = match read_patiently(&config) {
             Ok(bytes) => Session::load(&bytes).unwrap_or_else(|error| {
-                // Keep the unreadable file for the user and start fresh rather than refuse to start.
-                let aside = config.with_extension("broken.gsplit");
-                let _ = std::fs::rename(&config, &aside);
-                live.notices.push((format!("The configuration could not be read ({error}). It was moved to {}.", aside.display()), true));
+                // Keep the damaged file for the user and start fresh rather than refuse to start.
+                let notice = match set_aside(&config) {
+                    Ok(aside) => format!("The configuration could not be read ({error}). It was moved to {}.", aside.display()),
+                    Err(why) => {
+                        unread = true;
+                        format!("The configuration could not be read ({error}) and not be moved aside ({why}). Changes are not saved until it is repaired or removed.")
+                    }
+                };
+                live.notices.push((notice, true));
                 Session::default()
             }),
-            Err(_) => Session::default(),
+            // Nothing saved yet.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Session::default(),
+            // It is there, but somebody holds it or forbids it. Writing would destroy it.
+            Err(error) => {
+                unread = true;
+                written = None;
+                live.notices.push((format!("The configuration could not be opened ({error}). Your rules load as soon as it can be; until then nothing is saved."), true));
+                Session::default()
+            }
         };
         let autostart = Some((session.document().settings.autostart, session.document().settings.start_minimized));
-        let written = modified(&config);
         live.installed_folder = backend.installed_folder();
-        let mut controller = Self { session, backend, live, config: Some(config), autostart, written, ..Self::headless() };
+        live.autostart_unsafe = backend.autostart_unsafe();
+        let mut controller = Self { session, backend, live, config: Some(config), unread, autostart, written, ..Self::headless() };
         controller.backend.query_autostart();
         controller.sync();
         controller
@@ -119,7 +153,13 @@ impl Controller {
 
     /// Runs an engine command. A failure becomes a notice; a panic inside a command is caught so
     /// one bad command cannot take the app (and the driver's state) down with it.
+    ///
+    /// Any command but the renaming itself ends an open typing run first: it is a step of its own,
+    /// takes effect at once and is not taken back by an Escape in the text field.
     pub fn run(&mut self, id: &str, params: Value) -> Option<Value> {
+        if id != commands::RULE_RENAME {
+            self.end_typing(true);
+        }
         let session = &mut self.session;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.execute(id, &params)));
         let answer = match outcome {
@@ -162,7 +202,11 @@ impl Controller {
             self.backend.set_autostart(wanted.0, wanted.1);
         }
         self.autostart = Some(wanted);
-        if let Some(config) = self.config.clone() {
+        if self.unread {
+            if self.session.is_dirty() {
+                self.live.notices.push(("This change is not saved: the configuration file still cannot be read.".to_owned(), true));
+            }
+        } else if let Some(config) = self.config.clone() {
             match self
                 .session
                 .save()
@@ -184,7 +228,8 @@ impl Controller {
         /// How often the file is looked at.
         const EVERY: std::time::Duration = std::time::Duration::from_secs(2);
         let Some(config) = self.config.clone() else { return };
-        if self.session.in_gesture() || self.checked.is_some_and(|checked| checked.elapsed() < EVERY) {
+        // What is being typed right now is not lost to a reload; a field that only has focus may be.
+        if self.session.gesture_changed() || self.checked.is_some_and(|checked| checked.elapsed() < EVERY) {
             return;
         }
         self.checked = Some(std::time::Instant::now());
@@ -192,10 +237,16 @@ impl Controller {
         if now.is_none() || now == self.written {
             return;
         }
-        self.written = now;
+        // Held by its writer right now: the next look reads it.
         let Ok(bytes) = std::fs::read(&config) else { return };
+        self.written = now;
         match Session::load(&bytes) {
-            Ok(session) if session.document() != self.session.document() => {
+            Ok(session) if self.unread || session.document() != self.session.document() => {
+                if std::mem::take(&mut self.unread) {
+                    // These settings are the ones Windows was given before, not a change.
+                    self.autostart = None;
+                }
+                self.typing = None;
                 self.session = session;
                 self.synced = None;
                 self.live.notices.push(("The configuration was changed outside the app and has been reloaded.".to_owned(), false));
@@ -215,6 +266,39 @@ impl Controller {
         self.sync();
         self.backend.poll(&mut self.live);
         self.upkeep_updates();
+        self.upkeep_firewall();
+    }
+
+    /// Reads the firewall's rules for the programs in effect again.
+    pub fn check_firewall(&mut self) {
+        self.firewall_for = Some(self.firewall_subject());
+        self.firewall_at = Instant::now();
+        let rules: Vec<RuleId> = self.session.document().effective_rules().iter().map(|rule| rule.id).collect();
+        self.backend.load_firewall(&mut self.live, &rules);
+    }
+
+    fn firewall_subject(&self) -> (u64, Option<u32>) {
+        let mut hasher = std::hash::DefaultHasher::new();
+        self.live.resolved_revision.hash(&mut hasher);
+        for rule in self.session.document().effective_rules() {
+            rule.id.hash(&mut hasher);
+        }
+        (hasher.finish(), self.live.status.internet.as_ref().map(|adapter| adapter.if_index))
+    }
+
+    /// Keeps the firewall report up to date while somebody can see what it says: the window warns
+    /// about blocked programs whether or not the Firewall tab was ever opened.
+    fn upkeep_firewall(&mut self) {
+        // Nothing to ask about before the rules were turned into programs.
+        if !self.window_visible || self.live.resolved_revision == 0 {
+            return;
+        }
+        let subject = self.firewall_subject();
+        let unsettled =
+            self.live.firewall.ready().is_some_and(|view| !view.blocked().is_empty() || (view.direct_profile.is_none() && subject.1.is_some()));
+        if self.firewall_for != Some(subject) || (unsettled && self.firewall_at.elapsed() >= FIREWALL_AGAIN) {
+            self.check_firewall();
+        }
     }
 
     /// Looks for a new version now and says what it found, whatever the update setting is.
@@ -242,6 +326,11 @@ impl Controller {
         self.live.restart_for_update
     }
 
+    /// Whether a downloaded update installs on its own once the window is hidden.
+    pub fn installs_by_itself(&self) -> bool {
+        self.session.document().settings.updates == UpdateMode::Install && self.updates_itself() && !self.auto_update_paused
+    }
+
     /// Checks on schedule, and moves an update on as far as the setting allows: "install"
     /// downloads at once and installs while the window is hidden; otherwise only what the user
     /// asked for happens.
@@ -251,7 +340,11 @@ impl Controller {
             self.next_update_check = Instant::now() + UPDATE_CHECK_EVERY;
             self.backend.check_update(&mut self.live, false);
         }
-        let automatic = mode == UpdateMode::Install && self.updates_itself() && !self.auto_update_paused;
+        let automatic = self.installs_by_itself();
+        // The user asked for that one attempt. Finding the version again later is not asking.
+        if matches!(self.live.update, UpdateState::Failed { .. }) {
+            self.install_wanted = false;
+        }
         match &self.live.update {
             UpdateState::Available(release) if self.updates_itself() && (automatic || self.install_wanted) => {
                 let release = release.clone();
@@ -270,6 +363,7 @@ impl Controller {
 
     /// Lets go of the driver. Call before the process exits.
     pub fn shutdown(&mut self) {
+        self.end_typing(true);
         self.sync();
         self.backend.shutdown();
     }
@@ -279,22 +373,50 @@ fn modified(path: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
 }
 
-/// Writes through a temporary file beside the destination, so a crash never leaves half a file.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder)?;
+/// Reads a file that a virus scanner, a backup or the CLI may hold for a moment.
+fn read_patiently(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut tries = 1;
+    loop {
+        match std::fs::read(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound && tries < READ_TRIES => {
+                tries += 1;
+                std::thread::sleep(READ_PAUSE);
+            }
+            outcome => return outcome,
+        }
     }
-    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("config");
-    let staged = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = std::fs::File::create(&staged)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&staged, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&staged);
+}
+
+/// Moves a damaged configuration to a name beside it that is not taken, and returns that name.
+fn set_aside(config: &Path) -> std::io::Result<PathBuf> {
+    let name = |n: u32| config.with_extension(if n == 1 { "broken.gsplit".to_owned() } else { format!("broken-{n}.gsplit") });
+    let aside = (1..1000).map(name).find(|path| !path.exists()).unwrap_or_else(|| name(1));
+    std::fs::rename(config, &aside)?;
+    Ok(aside)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use goosesplit_winsys::update::{Asset, Release};
+
+    #[test]
+    fn a_failed_install_is_forgotten_and_not_caught_up_on_when_the_version_is_found_again() {
+        // Found by review: the wish outlived the failure, so the next check, hours later,
+        // installed the update and closed the app unasked.
+        let asset = || Asset { name: String::new(), url: String::new(), size: 1 };
+        let release =
+            Release { version: Version::parse("99.0.0").unwrap(), page: String::new(), notes: String::new(), installer: asset(), sums: asset() };
+        let mut controller = Controller::headless();
+        controller.live.installed_folder = Some(PathBuf::from(r"C:\Program Files\GooseSplit"));
+        controller.live.update = UpdateState::Available(release.clone());
+        controller.install_update();
+        assert!(controller.install_wanted);
+        controller.live.update = UpdateState::Failed { error: "no connection".to_owned(), release: Some(release.clone()) };
+        controller.tick();
+        assert!(!controller.install_wanted);
+        // Asking again is a new attempt.
+        controller.install_update();
+        assert!(controller.install_wanted);
     }
-    result
 }

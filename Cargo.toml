@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.95"
@@ -25,7 +25,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 
 # Local time of day for the log view.
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform"] }
 
 # windows (one version for the whole workspace; each crate names the API families it uses)
 windows = "0.62"

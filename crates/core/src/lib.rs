@@ -11,7 +11,12 @@ pub const FORMAT: &str = "goosesplit";
 /// The newest file version this build writes and reads.
 pub const FORMAT_VERSION: u32 = 1;
 /// Upper bound on a configuration file. Files are untrusted input: refuse before allocating.
-pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// Nothing larger is written either, so what was saved can always be read again.
+pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// The highest id taken over from a file: the largest whole number every JSON reader keeps exact.
+/// A file with a higher one gets new ids throughout, so the counter can never run out and hand
+/// the same id to two rules.
+const MAX_ID: u64 = (1 << 53) - 1;
 /// Upper bound on profiles.
 pub const MAX_PROFILES: usize = 64;
 /// Upper bound on rules in one profile.
@@ -364,7 +369,8 @@ struct Envelope {
 pub fn write(document: &Document, saved_by: &str) -> Result<Vec<u8>, FormatError> {
     let document = serde_json::to_value(document).map_err(|error| FormatError::Damaged(error.to_string()))?;
     let envelope = Envelope { format: FORMAT.to_owned(), version: FORMAT_VERSION, saved_by: saved_by.to_owned(), document };
-    serde_json::to_vec_pretty(&envelope).map_err(|error| FormatError::Damaged(error.to_string()))
+    let bytes = serde_json::to_vec_pretty(&envelope).map_err(|error| FormatError::Damaged(error.to_string()))?;
+    if bytes.len() > MAX_FILE_BYTES { Err(FormatError::TooLarge) } else { Ok(bytes) }
 }
 
 /// Reads file bytes. Every limit is checked before the data is trusted, and what can be repaired
@@ -373,6 +379,8 @@ pub fn read(bytes: &[u8]) -> Result<Document, FormatError> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(FormatError::TooLarge);
     }
+    // Windows editors and PowerShell like to put a byte order mark in front of UTF-8 text.
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| FormatError::WrongFormat)?;
     if envelope.format != FORMAT {
         return Err(FormatError::WrongFormat);
@@ -392,6 +400,7 @@ fn repair(document: &mut Document) {
     if document.profiles.is_empty() {
         document.profiles.push(Profile { id: ProfileId(1), name: DEFAULT_PROFILE_NAME.to_owned(), rules: Vec::new() });
     }
+    renumber_if_too_high(document);
     // Ids must be unique: a file edited by hand may repeat one. Hand out new ones past the highest.
     let highest = document.profiles.iter().flat_map(|profile| std::iter::once(profile.id.0).chain(profile.rules.iter().map(|rule| rule.id.0))).max();
     document.next_id = document.next_id.max(highest.unwrap_or(0).saturating_add(1));
@@ -433,6 +442,31 @@ fn repair(document: &mut Document) {
         && (name.trim().is_empty() || name.chars().count() > MAX_NAME_CHARS * 4)
     {
         document.settings.tunnel = TunnelChoice::Auto;
+    }
+}
+
+/// Gives every profile and rule a new id, counted from 1, when the file's ids leave no room to
+/// count on from. The active profile stays the active one.
+fn renumber_if_too_high(document: &mut Document) {
+    let ids = |profile: &Profile| std::iter::once(profile.id.0).chain(profile.rules.iter().map(|rule| rule.id.0)).max().unwrap_or(0);
+    if document.next_id <= MAX_ID && document.profiles.iter().all(|profile| ids(profile) <= MAX_ID) {
+        return;
+    }
+    let active = document.profiles.iter().position(|profile| profile.id == document.active);
+    let mut next = 1;
+    let mut fresh = || {
+        next += 1;
+        next - 1
+    };
+    for profile in &mut document.profiles {
+        profile.id = ProfileId(fresh());
+        for rule in &mut profile.rules {
+            rule.id = RuleId(fresh());
+        }
+    }
+    document.next_id = fresh();
+    if let Some(profile) = active.and_then(|index| document.profiles.get(index)) {
+        document.active = profile.id;
     }
 }
 
@@ -508,6 +542,27 @@ mod tests {
         let copied: Vec<u64> = document.profile(copy).unwrap().rules.iter().map(|rule| rule.id.0).collect();
         assert_eq!(original.len(), copied.len());
         assert!(copied.iter().all(|id| !original.contains(id)));
+    }
+
+    #[test]
+    fn a_file_whose_ids_leave_no_room_gets_new_ones_and_keeps_its_active_profile() {
+        let odd = format!(
+            "{{\"format\":\"{FORMAT}\",\"version\":1,\"document\":{{\"enabled\":true,\"active\":{max},\"next_id\":{max},\"profiles\":[\
+             {{\"id\":1,\"name\":\"A\",\"rules\":[]}},{{\"id\":{max},\"name\":\"B\",\"rules\":[]}}]}}}}",
+            max = u64::MAX
+        );
+        let mut document = read(odd.as_bytes()).unwrap();
+        assert_eq!(document.active_profile().name, "B");
+        let first = document.add_rule(document.active, RuleKind::Exe, r"C:\a.exe", "").unwrap();
+        let second = document.add_rule(document.active, RuleKind::Exe, r"C:\b.exe", "").unwrap();
+        assert_ne!(first, second, "removing one rule would remove the other");
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_make_a_file_unreadable() {
+        let mut bytes = b"\xef\xbb\xbf".to_vec();
+        bytes.extend(write(&sample(), "test").unwrap());
+        assert_eq!(read(&bytes).unwrap(), sample());
     }
 
     #[test]

@@ -39,6 +39,7 @@ A crate depends only on strictly lower layers, and nothing below `ui-egui` uses 
 
 ```powershell
 cargo xtask ci                                   # before calling work done
+cargo deny check                                 # after changing dependencies (CI runs it too, and weekly)
 cargo test -p <crate>                            # while working
 cargo clippy -p <crate> --all-targets -- -D warnings
 $env:GOOSESPLIT_SNAPSHOT_DIR = "shots"; cargo test -p goosesplit-ui-egui --test snapshot -- --ignored   # look at the window
