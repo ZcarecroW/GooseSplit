@@ -54,8 +54,16 @@ icons! {
 struct Cache {
     /// By icon and pixel size.
     glyphs: HashMap<(Icon, u32), TextureHandle>,
-    /// By program path and pixel size. `None`: asked for, not here yet, or the program has no icon.
-    apps: HashMap<(PathBuf, u32), Option<TextureHandle>>,
+    /// By program path and pixel size.
+    apps: HashMap<(PathBuf, u32), AppTexture>,
+}
+
+enum AppTexture {
+    /// Asked for, not here yet.
+    Asked,
+    /// Windows gave none: the program has no icon, or could not be read.
+    Absent,
+    Ready(TextureHandle),
 }
 
 fn cache(ctx: &Context) -> Arc<Mutex<Cache>> {
@@ -211,15 +219,15 @@ pub fn app_icon(ctx: &Context, exe: &Path, pixels: u32) -> AppIcon {
     let cache = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     match cache.apps.get(&(exe.to_owned(), pixels)) {
         None => AppIcon::Unknown,
-        Some(None) => AppIcon::Missing,
-        Some(Some(texture)) => AppIcon::Ready(texture.id()),
+        Some(AppTexture::Asked | AppTexture::Absent) => AppIcon::Missing,
+        Some(AppTexture::Ready(texture)) => AppIcon::Ready(texture.id()),
     }
 }
 
 /// Remembers that the icon of `exe` was asked for at this size, so it is asked for once.
 pub fn requested(ctx: &Context, exe: &Path, pixels: u32) {
     let cache = cache(ctx);
-    cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).apps.entry((exe.to_owned(), pixels)).or_insert(None);
+    cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).apps.entry((exe.to_owned(), pixels)).or_insert(AppTexture::Asked);
 }
 
 /// Stores a program's icon as Windows returned it for a size of `pixels`.
@@ -231,7 +239,14 @@ pub fn store_app_icon(ctx: &Context, exe: &Path, pixels: u32, icon: Option<&Rgba
         ctx.load_texture(format!("app-{}-{pixels}", exe.display()), image, filter)
     });
     let cache = cache(ctx);
+    let texture = texture.map_or(AppTexture::Absent, AppTexture::Ready);
     cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).apps.insert((exe.to_owned(), pixels), texture);
+}
+
+/// Forgets which programs gave no icon, so they are asked again: their drive may be there now.
+pub fn forget_absent(ctx: &Context) {
+    let cache = cache(ctx);
+    cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).apps.retain(|_, texture| !matches!(texture, AppTexture::Absent));
 }
 
 #[cfg(test)]

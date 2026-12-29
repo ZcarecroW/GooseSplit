@@ -1,9 +1,9 @@
 //! Everything the window needs from the system, behind one type, so the frame never blocks.
 //!
-//! The [`Backend`] owns the driver agent and one worker thread for the slow questions (which
-//! programs does a folder hold, which apps are running, what does the firewall say). Requests
-//! return at once; answers arrive in [`Live`] on a later frame. A headless backend answers
-//! nothing, which is what the UI tests and the offscreen renderer use.
+//! The [`Backend`] owns the driver agent, one thread that turns rules into programs, and one
+//! worker thread for the other slow questions (which apps are running, what does the firewall
+//! say). Requests return at once; answers arrive in [`Live`] on a later frame. A headless backend
+//! answers nothing, which is what the UI tests and the offscreen renderer use.
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -14,11 +14,11 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-use goosesplit_core::{Rule, RuleId, TunnelChoice};
+use goosesplit_core::{Rule, RuleId, RuleKind, TunnelChoice, target_key};
 use goosesplit_splitdrv::{Agent, Plan, Status, TunnelSelector};
 use goosesplit_winsys::apps::{Rgba, RunningApp, StoreApp};
 use goosesplit_winsys::connections::Connection;
-use goosesplit_winsys::firewall::{Profile, Report};
+use goosesplit_winsys::firewall::{AppReport, Profile, Report};
 use goosesplit_winsys::resolve::Resolved;
 use goosesplit_winsys::update::{Release, Version};
 use goosesplit_winsys::{apps, autostart, connections, firewall, probe, resolve, update};
@@ -36,6 +36,9 @@ const PROBE_EXE: &str = "goosesplit-probe.exe";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 /// `CREATE_NO_WINDOW`: the helper is a console program and must not flash a console.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Folder of Windows' own packaged components (file pickers, the lock screen), which are no use
+/// as rules.
+const SYSTEM_APPS: &str = r"\windows\systemapps\";
 
 /// Something that is fetched on request.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -63,9 +66,24 @@ pub struct FirewallView {
     pub direct_profile: Option<Profile>,
     /// The direct adapter's name, for the explanation.
     pub direct_adapter: Option<String>,
+    /// See [`FirewallView::blocked`]. Worked out once: a folder rule can stand for thousands of
+    /// programs, and the window asks in every frame.
+    blocked: Vec<PathBuf>,
+    blocked_by_rules: usize,
 }
 
 impl FirewallView {
+    pub fn new(report: Report, direct_profile: Option<Profile>, direct_adapter: Option<String>) -> Self {
+        let mut view = Self { report, direct_profile, direct_adapter, blocked: Vec::new(), blocked_by_rules: 0 };
+        if let Some(profile) = direct_profile {
+            let strict = view.needs_rules();
+            let stopped = |app: &&AppReport| if strict { !app.allowed_on(profile) } else { app.blocks_on(profile) };
+            view.blocked = view.report.apps.iter().filter(stopped).map(|app| app.exe.clone()).collect();
+            view.blocked_by_rules = view.blocked.iter().filter(|exe| !is_probe(exe)).count();
+        }
+        view
+    }
+
     /// Whether outbound connections need an allow rule on the direct adapter's profile.
     pub fn needs_rules(&self) -> bool {
         self.direct_profile.is_some_and(|wanted| {
@@ -75,23 +93,13 @@ impl FirewallView {
 
     /// The programs Windows Firewall will block on the direct connection: with outbound blocked
     /// by default, those without an allow rule; otherwise only those with a block rule.
-    pub fn blocked(&self) -> Vec<&Path> {
-        let Some(profile) = self.direct_profile else { return Vec::new() };
-        let strict = self.needs_rules();
-        self.report
-            .apps
-            .iter()
-            .filter(|app| {
-                let blocks = app.rules.iter().any(|rule| !rule.allow && rule.profiles.contains(&profile));
-                if strict { !app.allowed_on(profile) } else { blocks }
-            })
-            .map(|app| app.exe.as_path())
-            .collect()
+    pub fn blocked(&self) -> &[PathBuf] {
+        &self.blocked
     }
 
-    /// The blocked programs the user's rules name: not the connection test's helper.
+    /// How many of the blocked programs the user's rules name: not the connection test's helper.
     pub fn blocked_by_rules(&self) -> usize {
-        self.blocked().iter().filter(|exe| exe.file_name().is_none_or(|name| !name.eq_ignore_ascii_case(PROBE_EXE))).count()
+        self.blocked_by_rules
     }
 }
 
@@ -169,13 +177,13 @@ pub fn is_newer(version: Version) -> bool {
 pub struct Live {
     pub status: Status,
     /// What each rule of the active profile stands for.
-    pub resolved: HashMap<RuleId, Resolved>,
+    pub resolved: HashMap<RuleId, Arc<Resolved>>,
     /// Counts every change of `resolved`. Zero: the rules were not looked at yet.
     pub resolved_revision: u64,
-    pub running_apps: Loadable<Vec<RunningApp>>,
-    pub store_apps: Loadable<Vec<StoreApp>>,
+    pub running_apps: Loadable<Arc<[RunningApp]>>,
+    pub store_apps: Loadable<Arc<[StoreApp]>>,
     pub connections: Vec<Connection>,
-    pub firewall: Loadable<FirewallView>,
+    pub firewall: Loadable<Arc<FirewallView>>,
     pub test: Loadable<TestResult>,
     /// Whether the "start with Windows" task exists. `None`: not asked yet.
     pub autostart: Option<bool>,
@@ -206,57 +214,114 @@ struct Wanted {
 }
 
 /// The programs to exclude: those of the rules that are not paused.
-fn programs(rules: &[Rule], resolved: &[Resolved]) -> Vec<PathBuf> {
+fn programs(rules: &[Rule], resolved: &[Arc<Resolved>]) -> Vec<PathBuf> {
     let active: HashSet<RuleId> = rules.iter().filter(|rule| rule.enabled).map(|rule| rule.id).collect();
     resolved.iter().filter(|resolved| active.contains(&resolved.rule)).flat_map(|resolved| resolved.exes.iter().cloned()).collect()
 }
 
+/// What a rule names, whichever profile it is in: its kind and the key of its target.
+type Subject = (RuleKind, String);
+
+fn subject(rule: &Rule) -> Subject {
+    (rule.kind, target_key(&rule.target))
+}
+
+/// How program paths are compared: Windows does not tell upper from lower case.
+fn exe_key(exe: &Path) -> String {
+    target_key(&exe.to_string_lossy())
+}
+
 /// Hands plans to the driver agent in the order the user made the changes.
 ///
-/// Finding the programs behind the rules can take a while (a large folder, a sleeping disk). The
-/// main switch must not wait for it: switching off is passed on at once, and a search that was
-/// started before and ends later no longer counts.
+/// Finding the programs behind the rules can take a while (a large folder, a sleeping disk). What
+/// the user takes out of the exclusion must not wait for it: switching off is passed on at once,
+/// and so is the last plan without the programs of a rule that was paused, removed or left behind
+/// in another profile. What comes in waits for the search. A search that was started before a
+/// change and ends after it no longer counts.
 struct Planner {
-    latest: Mutex<u64>,
+    progress: Mutex<Progress>,
+    /// Where the connection test's helper is, if it is there at all. It stays in every plan: with
+    /// an empty one the agent would close the default route it opened, only to open it again.
+    helper: Option<PathBuf>,
     send: Box<dyn Fn(Plan) + Send + Sync>,
 }
 
-impl Planner {
-    fn new(send: impl Fn(Plan) + Send + Sync + 'static) -> Self {
-        Self { latest: Mutex::new(0), send: Box::new(send) }
-    }
+#[derive(Default)]
+struct Progress {
+    /// The number of the newest change.
+    latest: u64,
+    /// The plan the agent has.
+    sent: Option<Plan>,
+    /// What the last finished search found, by what the rules name: another profile may hold the
+    /// same app under another id.
+    found: HashMap<Subject, Arc<Resolved>>,
+}
 
-    fn lock(&self) -> MutexGuard<'_, u64> {
-        self.latest.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Takes note of a change and returns its number.
-    fn announce(&self, enabled: bool, tunnel: &TunnelSelector) -> u64 {
-        let mut latest = self.lock();
-        *latest += 1;
-        if !enabled {
-            (self.send)(Plan { enabled, tunnel: tunnel.clone(), exes: Vec::new() });
+impl Progress {
+    /// The plan the agent has, less every program that no rule of `rules` in effect is known to
+    /// stand for. `None` when nothing goes away. Asks Windows nothing: it runs in a frame.
+    fn reduced(&self, tunnel: &TunnelSelector, rules: &[Rule], helper: Option<&Path>) -> Option<Plan> {
+        let sent = self.sent.as_ref().filter(|sent| sent.enabled)?;
+        let mut keep: HashSet<String> = helper.map(exe_key).into_iter().collect();
+        for rule in rules.iter().filter(|rule| rule.enabled) {
+            match rule.kind {
+                RuleKind::Exe => drop(keep.insert(target_key(&rule.target))),
+                _ => keep.extend(self.found.get(&subject(rule)).into_iter().flat_map(|found| &found.exes).map(|exe| exe_key(exe))),
+            }
         }
-        *latest
+        let exes: Vec<PathBuf> = sent.exes.iter().filter(|exe| keep.contains(&exe_key(exe))).cloned().collect();
+        (exes.len() < sent.exes.len()).then(|| Plan { enabled: true, tunnel: tunnel.clone(), exes })
+    }
+}
+
+impl Planner {
+    fn new(helper: Option<PathBuf>, send: impl Fn(Plan) + Send + Sync + 'static) -> Self {
+        Self { progress: Mutex::default(), helper, send: Box::new(send) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Progress> {
+        self.progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Takes note of a change, passes on at once what it takes out, and returns its number.
+    fn announce(&self, enabled: bool, tunnel: &TunnelSelector, rules: &[Rule]) -> u64 {
+        let mut progress = self.lock();
+        progress.latest += 1;
+        let now = if enabled {
+            progress.reduced(tunnel, rules, self.helper.as_deref())
+        } else {
+            Some(Plan { enabled, tunnel: tunnel.clone(), exes: Vec::new() })
+        };
+        if let Some(plan) = now {
+            self.pass_on(&mut progress, plan);
+        }
+        progress.latest
     }
 
     fn is_latest(&self, number: u64) -> bool {
-        *self.lock() == number
+        self.lock().latest == number
     }
 
-    /// Passes the finished plan on, unless the user has changed something since.
-    fn apply(&self, number: u64, plan: Plan) -> bool {
-        let latest = self.lock();
-        let current = *latest == number;
+    /// Passes the finished plan on, made from what was `resolved` for `rules`, unless the user has
+    /// changed something since.
+    fn apply(&self, number: u64, plan: Plan, rules: &[Rule], resolved: &[Arc<Resolved>]) -> bool {
+        let mut progress = self.lock();
+        let current = progress.latest == number;
         if current {
-            (self.send)(plan);
+            progress.found = rules.iter().map(subject).zip(resolved.iter().cloned()).collect();
+            self.pass_on(&mut progress, plan);
         }
         current
+    }
+
+    /// Under the lock, so that the agent gets the plans in this order.
+    fn pass_on(&self, progress: &mut Progress, plan: Plan) {
+        progress.sent = Some(plan.clone());
+        (self.send)(plan);
     }
 }
 
 enum Job {
-    Resolve(Wanted),
     RunningApps,
     StoreApps,
     Firewall { exes: Vec<PathBuf>, direct: Option<(u32, String)> },
@@ -266,7 +331,7 @@ enum Job {
 }
 
 enum Outcome {
-    Resolved(Vec<Resolved>),
+    Resolved(Vec<Arc<Resolved>>),
     RunningApps(Vec<RunningApp>),
     StoreApps(Vec<StoreApp>),
     Firewall(Result<FirewallView, String>),
@@ -292,6 +357,9 @@ const STATUS_REPAINT_AFTER: Duration = Duration::from_millis(250);
 struct Real {
     agent: Arc<Agent>,
     planner: Arc<Planner>,
+    /// For the resolver thread, which has nothing else to do: the user's changes must not wait
+    /// behind a list of Store apps or a screenful of icons.
+    wanted: Sender<Wanted>,
     jobs: Sender<Job>,
     /// For the update threads, which answer like the worker.
     answers: Sender<Outcome>,
@@ -315,23 +383,29 @@ impl Backend {
         Self::default()
     }
 
-    /// Starts the driver agent and the worker. `wake` is called from other threads whenever
+    /// Starts the driver agent, the resolver and the worker. `wake` is called from other threads whenever
     /// something new is ready, to ask for a frame within the time it is given (zero: now).
     pub fn start(wake: impl Fn(Duration) + Send + Sync + Clone + 'static) -> Self {
         let status_wake = wake.clone();
         let agent = Arc::new(Agent::spawn(goosesplit_splitdrv::service::shipped_file(), move || status_wake(STATUS_REPAINT_AFTER)));
+        let (wanted, changes) = mpsc::channel();
         let (jobs, inbox) = mpsc::channel();
         let (answers, outcomes) = mpsc::channel();
         let plan_agent = agent.clone();
-        let planner = Arc::new(Planner::new(move |plan| plan_agent.set_plan(plan)));
-        let (worker_planner, worker_answers, worker_wake) = (planner.clone(), answers.clone(), wake.clone());
-        let spawned = std::thread::Builder::new()
-            .name("goosesplit-worker".to_owned())
-            .spawn(move || worker(&inbox, &worker_answers, &worker_planner, &worker_wake));
-        if let Err(error) = spawned {
+        let planner = Arc::new(Planner::new(beside_app(PROBE_EXE), move |plan| plan_agent.set_plan(plan)));
+        let (resolver_planner, resolver_answers, resolver_wake) = (planner.clone(), answers.clone(), wake.clone());
+        let resolver = std::thread::Builder::new()
+            .name("goosesplit-resolver".to_owned())
+            .spawn(move || resolver(&changes, &resolver_answers, &resolver_planner, &resolver_wake));
+        if let Err(error) = resolver {
+            log::error!("the resolver thread could not be started: {error}");
+        }
+        let (worker_answers, worker_wake) = (answers.clone(), wake.clone());
+        let worker = std::thread::Builder::new().name("goosesplit-worker".to_owned()).spawn(move || worker(&inbox, &worker_answers, &worker_wake));
+        if let Err(error) = worker {
             log::error!("the worker thread could not be started: {error}");
         }
-        let real = Real { agent, planner, jobs, answers, outcomes, wake: Arc::new(wake), cancel: Arc::default(), seen: None };
+        let real = Real { agent, planner, wanted, jobs, answers, outcomes, wake: Arc::new(wake), cancel: Arc::default(), seen: None };
         Self { real: Some(real) }
     }
 
@@ -415,7 +489,13 @@ impl Backend {
         self.real.as_ref().is_some_and(|real| real.jobs.send(job).is_ok())
     }
 
-    /// Hands over what the configuration says now. The worker finds the programs behind the
+    /// The driver agent. Its [`Agent::shutdown`] resets the driver whoever calls it, so a way out
+    /// that cannot reach the backend can still leave the driver as it was found.
+    pub fn agent(&self) -> Option<Arc<Agent>> {
+        self.real.as_ref().map(|real| real.agent.clone())
+    }
+
+    /// Hands over what the configuration says now. The resolver finds the programs behind the
     /// rules and gives the driver agent its plan.
     pub fn set_rules(&self, enabled: bool, tunnel: &TunnelChoice, rules: Vec<Rule>) {
         let tunnel = match tunnel {
@@ -423,8 +503,8 @@ impl Backend {
             TunnelChoice::Adapter(name) => TunnelSelector::Named(name.clone()),
         };
         if let Some(real) = &self.real {
-            let number = real.planner.announce(enabled, &tunnel);
-            let _ = real.jobs.send(Job::Resolve(Wanted { number, enabled, tunnel, rules }));
+            let number = real.planner.announce(enabled, &tunnel, &rules);
+            let _ = real.wanted.send(Wanted { number, enabled, tunnel, rules });
         }
     }
 
@@ -464,8 +544,8 @@ impl Backend {
     }
 
     pub fn run_test(&self, live: &mut Live) {
-        // On a thread of its own: it may wait a minute for an answer, and the worker is needed to
-        // put the user's changes into effect.
+        // On a thread of its own: it may wait a minute for an answer, and the worker is needed for
+        // everything else the window asks.
         if live.test != Loadable::Loading && self.spawn("goosesplit-test", |answer| answer(Outcome::Test(test()))) {
             live.test = Loadable::Loading;
         }
@@ -524,9 +604,9 @@ impl Backend {
                         live.resolved_revision += 1;
                     }
                 }
-                Outcome::RunningApps(apps) => live.running_apps = Loadable::Ready(apps),
-                Outcome::StoreApps(apps) => live.store_apps = Loadable::Ready(apps),
-                Outcome::Firewall(Ok(view)) => live.firewall = Loadable::Ready(view),
+                Outcome::RunningApps(apps) => live.running_apps = Loadable::Ready(apps.into()),
+                Outcome::StoreApps(apps) => live.store_apps = Loadable::Ready(apps.into()),
+                Outcome::Firewall(Ok(view)) => live.firewall = Loadable::Ready(Arc::new(view)),
                 Outcome::Firewall(Err(error)) => {
                     live.firewall = Loadable::Idle;
                     live.notices.push((format!("Windows Firewall could not be read: {error}"), true));
@@ -588,49 +668,68 @@ fn on_update_checked(live: &mut Live, result: Result<Release, String>, manual: b
     }
 }
 
-fn probe_exe() -> Option<PathBuf> {
-    let beside = std::env::current_exe().ok()?.with_file_name(PROBE_EXE);
-    beside.is_file().then_some(beside)
+/// The path of `name` in the app's own folder, whether or not it is there.
+fn beside_app(name: &str) -> Option<PathBuf> {
+    std::env::current_exe().ok().map(|exe| exe.with_file_name(name))
 }
 
-fn worker(inbox: &Receiver<Job>, answers: &Sender<Outcome>, planner: &Planner, wake: &(impl Fn(Duration) + Send + Sync)) {
-    // What was resolved last, and when it is due again: other jobs must not put that off.
+fn probe_exe() -> Option<PathBuf> {
+    beside_app(PROBE_EXE).filter(|exe| exe.is_file())
+}
+
+fn is_probe(exe: &Path) -> bool {
+    exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case(PROBE_EXE))
+}
+
+/// Turns the rules into programs after every change and again every [`RESOLVE_AGAIN`].
+fn resolver(changes: &Receiver<Wanted>, answers: &Sender<Outcome>, planner: &Planner, wake: &(impl Fn(Duration) + Send + Sync)) {
+    // What was resolved last, and when it is due again.
     let mut again: Option<(Instant, Wanted)> = None;
     loop {
         let wait = again.as_ref().map_or(RESOLVE_AGAIN, |(due, _)| due.saturating_duration_since(Instant::now()));
-        let received = if wait.is_zero() { Err(RecvTimeoutError::Timeout) } else { inbox.recv_timeout(wait) };
-        let job = match received {
-            Ok(job) => job,
+        let wanted = match changes.recv_timeout(wait) {
+            Ok(wanted) => wanted,
             // Time to look at the folders again.
             Err(RecvTimeoutError::Timeout) => match again.take() {
-                Some((_, wanted)) => Job::Resolve(wanted),
+                Some((_, wanted)) => wanted,
                 None => continue,
             },
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        again = None;
+        if !planner.is_latest(wanted.number) {
+            // A newer change waits in the queue.
+            continue;
+        }
+        let resolved: Vec<Arc<Resolved>> = resolve::resolve(&wanted.rules).into_iter().map(Arc::new).collect();
+        let mut exes = programs(&wanted.rules, &resolved);
+        // The test helper is always excluded, so "Test connection" checks the real thing.
+        exes.extend(probe_exe());
+        let plan = Plan { enabled: wanted.enabled, tunnel: wanted.tunnel.clone(), exes };
+        if !planner.apply(wanted.number, plan, &wanted.rules, &resolved) {
+            continue;
+        }
+        again = Some((Instant::now() + RESOLVE_AGAIN, wanted));
+        if answers.send(Outcome::Resolved(resolved)).is_err() {
+            return;
+        }
+        wake(Duration::ZERO);
+    }
+}
+
+/// Answers the other questions, one after the other, until the backend is gone.
+fn worker(inbox: &Receiver<Job>, answers: &Sender<Outcome>, wake: &(impl Fn(Duration) + Send + Sync)) {
+    for job in inbox {
         let outcome = match job {
-            Job::Resolve(wanted) => {
-                again = None;
-                if !planner.is_latest(wanted.number) {
-                    // A newer change waits in the queue.
-                    continue;
-                }
-                let resolved = resolve::resolve(&wanted.rules);
-                let mut exes = programs(&wanted.rules, &resolved);
-                // The test helper is always excluded, so "Test connection" checks the real thing.
-                exes.extend(probe_exe());
-                if !planner.apply(wanted.number, Plan { enabled: wanted.enabled, tunnel: wanted.tunnel.clone(), exes }) {
-                    continue;
-                }
-                again = Some((Instant::now() + RESOLVE_AGAIN, wanted));
-                Outcome::Resolved(resolved)
-            }
             Job::RunningApps => Outcome::RunningApps(apps::running_apps()),
-            Job::StoreApps => Outcome::StoreApps(apps::store_apps()),
-            Job::Firewall { exes, direct } => Outcome::Firewall(firewall::inspect(&exes).map(|report| FirewallView {
-                report,
-                direct_profile: direct.as_ref().and_then(|(index, _)| firewall::adapter_profile(*index)),
-                direct_adapter: direct.map(|(_, name)| name),
+            Job::StoreApps => {
+                let mut found = apps::store_apps();
+                found.retain(|app| !app.install_dir.to_string_lossy().to_lowercase().contains(SYSTEM_APPS));
+                Outcome::StoreApps(found)
+            }
+            Job::Firewall { exes, direct } => Outcome::Firewall(firewall::inspect(&exes).map(|report| {
+                let profile = direct.as_ref().and_then(|(index, _)| firewall::adapter_profile(*index));
+                FirewallView::new(report, profile, direct.map(|(_, name)| name))
             })),
             Job::Connections(pids) => Outcome::Connections(connections::connections(&pids)),
             Job::Icon(exe, pixels) => {
@@ -677,7 +776,7 @@ fn test() -> TestResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use goosesplit_core::{Document, RuleKind};
+    use goosesplit_core::Document;
 
     #[test]
     fn a_paused_rule_excludes_nothing_although_the_window_knows_its_programs() {
@@ -689,24 +788,59 @@ mod tests {
         document.add_rule(active, RuleKind::Exe, r"C:\apps\running.exe", "").unwrap();
         document.set_rule_enabled(paused, false).unwrap();
         let rules = &document.active_profile().rules;
-        let resolved = resolve::resolve(rules);
+        let resolved: Vec<_> = resolve::resolve(rules).into_iter().map(Arc::new).collect();
         assert_eq!(resolved.len(), 2);
         assert_eq!(programs(rules, &resolved), [PathBuf::from(r"C:\apps\running.exe")]);
     }
 
-    #[test]
-    fn switching_off_does_not_wait_for_a_search_and_an_older_search_cannot_switch_on_again() {
+    /// A planner whose plans land in the list beside it.
+    fn planner() -> (Planner, Arc<Mutex<Vec<Plan>>>) {
         let plans = Arc::new(Mutex::new(Vec::new()));
         let sent = plans.clone();
-        let planner = Planner::new(move |plan| sent.lock().unwrap().push(plan.enabled));
-        let on = planner.announce(true, &TunnelSelector::Auto);
-        assert!(plans.lock().unwrap().is_empty(), "the programs are not known yet");
-        let off = planner.announce(false, &TunnelSelector::Auto);
-        assert_eq!(*plans.lock().unwrap(), [false]);
+        (Planner::new(Some(PathBuf::from(r"C:\app\probe.exe")), move |plan| sent.lock().unwrap().push(plan)), plans)
+    }
+
+    #[test]
+    fn switching_off_does_not_wait_for_a_search_and_an_older_search_cannot_switch_on_again() {
+        let (planner, plans) = planner();
+        let sent = || plans.lock().unwrap().iter().map(|plan| plan.enabled).collect::<Vec<_>>();
+        let on = planner.announce(true, &TunnelSelector::Auto, &[]);
+        assert!(sent().is_empty(), "the programs are not known yet");
+        let off = planner.announce(false, &TunnelSelector::Auto, &[]);
+        assert_eq!(sent(), [false]);
         // The search for the first change ends only now.
         let plan = |enabled| Plan { enabled, ..Plan::default() };
-        assert!(!planner.apply(on, plan(true)));
-        assert!(planner.apply(off, plan(false)));
-        assert_eq!(*plans.lock().unwrap(), [false, false]);
+        assert!(!planner.apply(on, plan(true), &[], &[]));
+        assert!(planner.apply(off, plan(false), &[], &[]));
+        assert_eq!(sent(), [false, false]);
+    }
+
+    #[test]
+    fn what_a_change_takes_out_does_not_wait_for_a_search_and_what_stays_is_not_dropped() {
+        let rule = |id, kind, target: &str, enabled| Rule { id: RuleId(id), kind, target: target.to_owned(), name: String::new(), enabled };
+        let (planner, plans) = planner();
+        let games = [r"D:\games\a.exe", r"D:\games\b.exe"];
+        let announce = |rules: &[Rule]| planner.announce(true, &TunnelSelector::Auto, rules);
+        let last = || plans.lock().unwrap().last().unwrap().exes.iter().map(|exe| exe.display().to_string()).collect::<Vec<_>>();
+        let count = || plans.lock().unwrap().len();
+
+        let rules = [rule(1, RuleKind::Folder, r"D:\games", true), rule(2, RuleKind::Exe, r"C:\apps\browser.exe", true)];
+        let first = announce(&rules);
+        assert_eq!(count(), 0, "nothing is known before the first search");
+        let found = |rule: &Rule, exes: &[&str]| Arc::new(Resolved { rule: rule.id, exes: exes.iter().map(PathBuf::from).collect(), problem: None });
+        let resolved = [found(&rules[0], &games), found(&rules[1], &[r"C:\apps\browser.exe"])];
+        let mut exes = programs(&rules, &resolved);
+        exes.push(PathBuf::from(r"C:\app\probe.exe"));
+        assert!(planner.apply(first, Plan { enabled: true, exes, ..Plan::default() }, &rules, &resolved));
+
+        // Another profile: the same folder under another id and spelling, no browser, a new app.
+        announce(&[rule(7, RuleKind::Folder, "d:/Games/", true), rule(8, RuleKind::Exe, r"C:\apps\new.exe", true)]);
+        assert_eq!((count(), last()), (2, vec![games[0].to_owned(), games[1].to_owned(), r"C:\app\probe.exe".to_owned()]));
+        // Adding or resuming takes nothing out: it waits for the search.
+        announce(&[rule(1, RuleKind::Folder, r"D:\games", true), rule(2, RuleKind::Exe, r"C:\apps\browser.exe", true)]);
+        assert_eq!(count(), 2);
+        // With every rule paused the test helper is left.
+        announce(&[rule(1, RuleKind::Folder, r"D:\games", false)]);
+        assert_eq!((count(), last()), (3, vec![r"C:\app\probe.exe".to_owned()]));
     }
 }

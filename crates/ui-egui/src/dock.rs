@@ -17,13 +17,13 @@ use crate::backend::{FirewallView, Loadable};
 use crate::controller::Controller;
 use crate::i18n::{tr, trf, trn};
 use crate::icons::Icon;
-use crate::rules::{kind_name, rule_status, running_count};
+use crate::rules::{kind_name, rule_status, running_of};
 use crate::theme::{self, Tokens};
 use crate::widgets::{self, Tone, Variant};
 
 /// Seconds between two looks at the connections while their tab is open.
 const CONNECTIONS_EVERY: f64 = 2.0;
-/// Most programs listed for a folder or Store-app rule.
+/// Most programs listed for a folder or Store-app rule, and most blocked ones by the firewall report.
 const LISTED_PROGRAMS: usize = 200;
 
 const TABS: [(DockTab, &str); 4] =
@@ -126,7 +126,7 @@ fn rule_details(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens, rule
     });
     widgets::property_row(ui, tr("Status"), |ui, _| {
         let (tone, text) = rule_status(c, rule);
-        widgets::status_dot(ui, tone, &text);
+        widgets::status_note(ui, tone, &text);
     });
     let target_label = match rule.kind {
         goosesplit_core::RuleKind::StoreApp => tr("Package"),
@@ -140,8 +140,8 @@ fn rule_details(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens, rule
         ui.add(egui::Label::new(RichText::new(&rule.target).family(egui::FontFamily::Monospace).size(t.font.mono).color(t.text.muted)).wrap());
     });
 
-    let resolved = c.live.resolved.get(&rule.id).cloned();
-    let exes = resolved.as_ref().map(|resolved| resolved.exes.clone()).unwrap_or_default();
+    let resolved = c.live.resolved.get(&rule.id);
+    let exes = resolved.map_or(&[][..], |resolved| &resolved.exes);
     if rule.kind != goosesplit_core::RuleKind::Exe {
         section(ui, &trf("Programs ({n})", &[("n", &exes.len())]), t);
         if resolved.is_none() {
@@ -150,25 +150,28 @@ fn rule_details(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens, rule
         for exe in exes.iter().take(LISTED_PROGRAMS) {
             path_line(ui, exe, t);
         }
-        if exes.len() > LISTED_PROGRAMS {
-            ui.label(faint(trf("and {n} more", &[("n", &(exes.len() - LISTED_PROGRAMS))]), t));
-        }
+        and_more(ui, t, exes.len());
     }
-    let running = running_count(c, &exes);
-    section(ui, &trf("Running now ({n})", &[("n", &running)]), t);
-    if running == 0 {
+    let running: Vec<_> = running_of(c, exes).collect();
+    section(ui, &trf("Running now ({n})", &[("n", &running.len())]), t);
+    if running.is_empty() {
         ui.label(faint(tr("None of its programs is running as an excluded process."), t));
     }
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = t.space.tight;
-        let runs =
-            |process: &&goosesplit_splitdrv::ExcludedProcess| exes.iter().any(|exe| exe.as_os_str().eq_ignore_ascii_case(process.image.as_os_str()));
-        for process in c.live.status.excluded.iter().filter(runs) {
+        for process in running {
             process_line(ui, t, process.pid, &process.image, "");
         }
     });
     ui.add_space(t.space.item);
     ui.label(faint(tr("Processes started by an excluded program go around the VPN too. A connection that was open before the rule existed moves over when it is opened again."), t));
+}
+
+/// Says how many of `all` programs a list cut at [`LISTED_PROGRAMS`] leaves out.
+fn and_more(ui: &mut Ui, t: &Tokens, all: usize) {
+    if all > LISTED_PROGRAMS {
+        ui.label(faint(trf("and {n} more", &[("n", &(all - LISTED_PROGRAMS))]), t));
+    }
 }
 
 /// Every excluded process, for when no rule is selected.
@@ -185,13 +188,15 @@ fn all_excluded(c: &Controller, ui: &mut Ui, t: &Tokens) {
 }
 
 fn connections(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
-    // Fresh data while the tab is open, none while it is not.
-    let now = ui.input(|input| input.time);
-    if now - app.connections_asked >= CONNECTIONS_EVERY {
-        app.connections_asked = now;
-        c.backend.load_connections(&c.live);
+    // Fresh data while the tab can be seen: a hidden window may still draw a frame now and then.
+    if c.window_visible {
+        let now = ui.input(|input| input.time);
+        if now - app.connections_asked >= CONNECTIONS_EVERY {
+            app.connections_asked = now;
+            c.backend.load_connections(&c.live);
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(CONNECTIONS_EVERY));
     }
-    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(CONNECTIONS_EVERY));
 
     let status = &c.live.status;
     let via = |local: IpAddr| -> (Option<Tone>, &'static str) {
@@ -292,10 +297,10 @@ fn firewall_report(c: &mut Controller, ui: &mut Ui, t: &Tokens, view: &FirewallV
         return;
     }
     if blocked.is_empty() {
-        widgets::status_dot(ui, Some(Tone::Good), tr("Windows Firewall lets all of them out on this connection."));
+        widgets::status_note(ui, Some(Tone::Good), tr("Windows Firewall lets all of them out on this connection."));
         return;
     }
-    widgets::status_dot(
+    widgets::status_note(
         ui,
         Some(Tone::Warn),
         &trn("{n} program is blocked on this connection", "{n} programs are blocked on this connection", blocked.len()),
@@ -312,7 +317,7 @@ fn firewall_report(c: &mut Controller, ui: &mut Ui, t: &Tokens, view: &FirewallV
         )
     };
     ui.label(muted(how, t));
-    for exe in blocked {
+    for exe in blocked.iter().take(LISTED_PROGRAMS) {
         ui.horizontal(|ui| {
             let label = trf("Copy the path of {name}", &[("name", &exe.file_name().unwrap_or_default().to_string_lossy())]);
             if widgets::icon_button(ui, Icon::Copy, &label, t.size.control_md, false).clicked() {
@@ -321,6 +326,7 @@ fn firewall_report(c: &mut Controller, ui: &mut Ui, t: &Tokens, view: &FirewallV
             ui.add(egui::Label::new(RichText::new(exe.display().to_string()).family(egui::FontFamily::Monospace).size(t.font.mono)).wrap());
         });
     }
+    and_more(ui, t, blocked.len());
     ui.add_space(t.space.item);
     ui.label(faint(tr("GooseSplit never creates or changes firewall rules."), t));
 }

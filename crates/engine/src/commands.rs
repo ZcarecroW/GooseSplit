@@ -50,6 +50,8 @@ pub struct CommandSpec {
     pub shortcut: Option<&'static str>,
     /// The parameters, for people and automation clients. `?` marks an optional one.
     pub params: &'static str,
+    /// The names in `params`. A call with any other name is refused.
+    pub keys: &'static [&'static str],
     pub enabled: Enabled,
     /// `enabled` only asks for a selected rule, and an `id` parameter names the rule instead:
     /// with an `id` the command runs whatever is selected.
@@ -66,7 +68,15 @@ const fn spec(
     enabled: Enabled,
     run: Run,
 ) -> CommandSpec {
-    CommandSpec { id, label, menu, shortcut, params, enabled, on_selection: false, run }
+    CommandSpec { id, label, menu, shortcut, params, keys: &[], enabled, on_selection: false, run }
+}
+
+impl CommandSpec {
+    /// Names the parameters the command takes. Without this it takes none.
+    const fn takes(mut self, keys: &'static [&'static str]) -> Self {
+        self.keys = keys;
+        self
+    }
 }
 
 /// Marks a command that acts on the selected rule unless an `id` is given.
@@ -78,31 +88,44 @@ const fn on_selection(mut spec: CommandSpec) -> CommandSpec {
 const CATALOG: &[CommandSpec] = &[
     spec(UNDO, "Undo", &["Edit"], Some("Ctrl+Z"), "{}", can_undo, undo),
     spec(REDO, "Redo", &["Edit"], Some("Ctrl+Shift+Z"), "{}", can_redo, redo),
-    spec(SPLIT_SET_ENABLED, "Turn split tunneling on or off", &["Rules"], Some("Ctrl+E"), "{enabled?} (none: toggle)", always, set_enabled),
-    spec(PROFILE_ADD, "New profile", &["Profile"], None, "{name?, activate?: true}", always, profile_add),
-    spec(PROFILE_DUPLICATE, "Duplicate profile", &["Profile"], None, "{id?, name?} (default: the active profile)", always, profile_duplicate),
-    spec(PROFILE_REMOVE, "Remove profile", &["Profile"], None, "{id?} (default: the active profile)", more_than_one_profile, profile_remove),
-    spec(PROFILE_RENAME, "Rename profile", &[], None, "{id?, name}", always, profile_rename),
-    spec(PROFILE_ACTIVATE, "Switch profile", &[], None, "{id}", always, profile_activate),
-    spec(RULE_ADD, "Add rule", &[], None, "{kind: exe|folder|storeApp, target, name?, profile?}", always, rule_add),
-    spec(RULE_SELECT, "Select rule", &[], None, "{id?} (none: clear)", always, rule_select),
-    on_selection(spec(RULE_REMOVE, "Remove rule", &["Rules"], Some("Delete"), "{id?} (default: the selection)", has_selection, rule_remove)),
-    on_selection(spec(
-        RULE_SET_ENABLED,
-        "Pause or resume rule",
-        &["Rules"],
-        Some("Ctrl+P"),
-        "{id?, enabled?} (default: the selection, toggled)",
-        has_selection,
-        rule_set_enabled,
-    )),
-    on_selection(spec(RULE_RENAME, "Rename rule", &[], None, "{id?, name} (default: the selection)", has_selection, rule_rename)),
-    spec(SETTINGS_SET_TUNNEL, "Choose the VPN adapter", &[], None, "{adapter?} (none: find it automatically)", always, set_tunnel),
-    spec(SETTINGS_SET_AUTOSTART, "Start with Windows", &[], None, "{enabled?} (none: toggle)", always, set_autostart),
-    spec(SETTINGS_SET_START_MINIMIZED, "Start in the notification area", &[], None, "{enabled?} (none: toggle)", always, set_start_minimized),
-    spec(SETTINGS_SET_UPDATES, "Choose how to update", &[], None, "{mode?: install|notify|off} (none: notify)", always, set_updates),
+    spec(SPLIT_SET_ENABLED, "Turn split tunneling on or off", &["Rules"], Some("Ctrl+E"), "{enabled?} (none: toggle)", always, set_enabled)
+        .takes(&["enabled"]),
+    spec(PROFILE_ADD, "New profile", &["Profile"], None, "{name?, activate?: true}", always, profile_add).takes(&["name", "activate"]),
+    spec(PROFILE_DUPLICATE, "Duplicate profile", &["Profile"], None, "{id?, name?} (default: the active profile)", always, profile_duplicate)
+        .takes(&["id", "name"]),
+    spec(PROFILE_REMOVE, "Remove profile", &["Profile"], None, "{id?} (default: the active profile)", more_than_one_profile, profile_remove)
+        .takes(&["id"]),
+    spec(PROFILE_RENAME, "Rename profile", &[], None, "{id?, name}", always, profile_rename).takes(&["id", "name"]),
+    spec(PROFILE_ACTIVATE, "Switch profile", &[], None, "{id}", always, profile_activate).takes(&["id"]),
+    spec(RULE_ADD, "Add rule", &[], None, "{kind: exe|folder|storeApp, target, name?, profile?}", always, rule_add)
+        .takes(&["kind", "target", "name", "profile"]),
+    spec(RULE_SELECT, "Select rule", &[], None, "{id?} (none: clear)", always, rule_select).takes(&["id"]),
+    on_selection(
+        spec(RULE_REMOVE, "Remove rule", &["Rules"], Some("Delete"), "{id?} (default: the selection)", has_selection, rule_remove).takes(&["id"]),
+    ),
+    on_selection(
+        spec(
+            RULE_SET_ENABLED,
+            "Pause or resume rule",
+            &["Rules"],
+            Some("Ctrl+P"),
+            "{id?, enabled?} (default: the selection, toggled)",
+            has_selection,
+            rule_set_enabled,
+        )
+        .takes(&["id", "enabled"]),
+    ),
+    on_selection(
+        spec(RULE_RENAME, "Rename rule", &[], None, "{id?, name} (default: the selection)", has_selection, rule_rename).takes(&["id", "name"]),
+    ),
+    spec(SETTINGS_SET_TUNNEL, "Choose the VPN adapter", &[], None, "{adapter?} (none: find it automatically)", always, set_tunnel)
+        .takes(&["adapter"]),
+    spec(SETTINGS_SET_AUTOSTART, "Start with Windows", &[], None, "{enabled?} (none: toggle)", always, set_autostart).takes(&["enabled"]),
+    spec(SETTINGS_SET_START_MINIMIZED, "Start in the notification area", &[], None, "{enabled?} (none: toggle)", always, set_start_minimized)
+        .takes(&["enabled"]),
+    spec(SETTINGS_SET_UPDATES, "Choose how to update", &[], None, "{mode?: install|notify|off} (none: notify)", always, set_updates).takes(&["mode"]),
     spec(CONFIG_EXPORT, "Export configuration", &[], None, "{} -> {text}", always, config_export),
-    spec(CONFIG_IMPORT, "Import configuration", &[], None, "{text}", always, config_import),
+    spec(CONFIG_IMPORT, "Import configuration", &[], None, "{text}", always, config_import).takes(&["text"]),
 ];
 
 /// Every command.
@@ -166,7 +189,7 @@ fn set_enabled(session: &mut Session, params: &Value) -> Result<Value, CommandEr
 
 fn profile_add(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let activate = flag(params, PROFILE_ADD, "activate")?.unwrap_or(true);
-    let given = params.get("name").and_then(Value::as_str).map(str::to_owned);
+    let given = optional_text(params, PROFILE_ADD, "name")?;
     let id = session.edit(|document| {
         let name = given.unwrap_or_else(|| free_profile_name(document, "Profile"));
         let id = document.add_profile(&name)?;
@@ -180,7 +203,7 @@ fn profile_add(session: &mut Session, params: &Value) -> Result<Value, CommandEr
 
 fn profile_duplicate(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let source = profile_target(session, params, PROFILE_DUPLICATE)?;
-    let given = params.get("name").and_then(Value::as_str).map(str::to_owned);
+    let given = optional_text(params, PROFILE_DUPLICATE, "name")?;
     let id = session.edit(|document| {
         let base = document.profile(source).map(|profile| profile.name.clone()).unwrap_or_default();
         let name = given.unwrap_or_else(|| free_profile_name(document, &format!("{base} copy")));
@@ -227,7 +250,7 @@ fn rule_add(session: &mut Session, params: &Value) -> Result<Value, CommandError
         expected: "exe, folder or storeApp",
     })?;
     let target = text(params, RULE_ADD, "target")?;
-    let name = params.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let name = optional_text(params, RULE_ADD, "name")?.unwrap_or_default();
     let profile = match params.get("profile") {
         Some(id) => id.as_u64().map(ProfileId).ok_or(CommandError::BadParam { command: RULE_ADD, name: "profile", expected: "a profile id" })?,
         None => session.document().active,
@@ -240,7 +263,10 @@ fn rule_add(session: &mut Session, params: &Value) -> Result<Value, CommandError
 
 /// Selecting is not an edit: it leaves no undo step and does not make the configuration dirty.
 fn rule_select(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
-    let wanted = params.get("id").and_then(Value::as_u64).map(RuleId);
+    let wanted = match params.get("id") {
+        None | Some(Value::Null) => None,
+        Some(id) => Some(id.as_u64().map(RuleId).ok_or(CommandError::BadParam { command: RULE_SELECT, name: "id", expected: "a rule id" })?),
+    };
     if let Some(id) = wanted
         && !session.document().active_profile().rules.iter().any(|rule| rule.id == id)
     {
@@ -366,6 +392,15 @@ fn profile_target(session: &Session, params: &Value, command: &'static str) -> R
 
 fn text(params: &Value, command: &'static str, name: &'static str) -> Result<String, CommandError> {
     params.get(name).and_then(Value::as_str).map(str::to_owned).ok_or(CommandError::BadParam { command, name, expected: "a string" })
+}
+
+/// An optional text parameter: absent is `None`, anything but a string is an error.
+fn optional_text(params: &Value, command: &'static str, name: &'static str) -> Result<Option<String>, CommandError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(CommandError::BadParam { command, name, expected: "a string" }),
+    }
 }
 
 /// An optional boolean parameter: absent is `None`, anything but a boolean is an error.

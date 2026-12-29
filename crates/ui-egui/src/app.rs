@@ -32,6 +32,10 @@ const TOAST_SECONDS: f64 = 5.0;
 const TOAST_OFFSET: f32 = 48.0;
 /// The frame at which a window that starts hidden is hidden: the first one after it appeared.
 const FRAMES_BEFORE_HIDING: u8 = 2;
+/// A window that should start hidden but could not be hidden yet (no notification-area icon while
+/// Explorer is still starting) tries again this often, for at most [`HIDE_TRIES`] times.
+const HIDE_RETRY: Duration = Duration::from_secs(1);
+const HIDE_TRIES: u8 = 120;
 /// The window redraws at least this often while it is shown.
 const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Below this window width the toolbar's add buttons show icons only.
@@ -159,8 +163,9 @@ pub struct Services {
     pub pick_export: Option<PickSave>,
     /// Opens a web page in the user's browser.
     pub open_url: Option<OpenUrl>,
-    /// Hides the window to the notification area. Without it, closing the window quits.
-    pub hide: Option<Box<dyn Fn()>>,
+    /// Hides the window to the notification area and says whether that worked: while there is no
+    /// icon there, the window is minimized instead. Without it, closing the window quits.
+    pub hide: Option<Box<dyn Fn() -> bool>>,
     /// Set from outside the window (the notification-area menu) to ask the app to quit.
     pub quit_requested: Option<Arc<AtomicBool>>,
     /// Told in every frame whether the main switch is on, to keep the notification-area menu's
@@ -169,6 +174,8 @@ pub struct Services {
     /// Whether the window is on screen or minimized, not hidden in the notification area. A
     /// hidden window may still run frames.
     pub window_shown: Option<Box<dyn Fn() -> bool>>,
+    /// Whether the window is minimized right now; egui's own answer is as old as the last input.
+    pub window_minimized: Option<Box<dyn Fn() -> bool>>,
 }
 
 struct Toast {
@@ -188,6 +195,8 @@ pub struct App {
     applied: Option<(Mode, Density)>,
     /// Hide the window to the notification area as soon as it has appeared (`--minimized`).
     pub start_hidden: bool,
+    /// How often a start in the notification area has tried to hide the window.
+    hide_tries: u8,
     /// Frames drawn so far, up to the few that matter at the start.
     frames: u8,
     /// The window is really closing, not hiding.
@@ -197,6 +206,9 @@ pub struct App {
     /// When the process started: the first frame logs how long the window took.
     pub started: Option<Instant>,
     frame_pacing: Frames,
+    /// The [`Live::resolved_revision`](crate::backend::Live) that missing program icons were last
+    /// asked for at.
+    icons_revision: u64,
     pub(crate) name_draft: Option<NameDraft>,
 }
 
@@ -230,11 +242,13 @@ impl App {
             toasts: Vec::new(),
             applied: None,
             start_hidden: false,
+            hide_tries: 0,
             frames: 0,
             quitting: false,
             connections_asked: f64::NEG_INFINITY,
             started: None,
             frame_pacing: Frames::new(),
+            icons_revision: 0,
             name_draft: None,
         }
     }
@@ -274,29 +288,46 @@ impl App {
         {
             log::info!("goosesplit: first frame {} ms after the start", started.elapsed().as_millis());
         }
-        if self.start_hidden && self.frames == FRAMES_BEFORE_HIDING {
-            self.start_hidden = false;
-            if let Some(hide) = &self.services.hide {
-                hide();
-            }
-        } else if self.start_hidden {
+        if self.start_hidden && self.frames < FRAMES_BEFORE_HIDING {
             ctx.request_repaint();
+        } else if self.start_hidden {
+            // Minimized for want of an icon, and since then opened by the user: it stays open.
+            let opened = self.hide_tries > 0 && !self.is_minimized(ctx);
+            let done = opened || self.hide_tries >= HIDE_TRIES || self.services.hide.as_ref().is_none_or(|hide| hide());
+            self.hide_tries = self.hide_tries.saturating_add(1);
+            self.start_hidden = !done;
+            if !done {
+                ctx.request_repaint_after(HIDE_RETRY);
+            }
         }
-        // A slow heartbeat while the window is shown: a configuration changed by the CLI is
-        // picked up without waiting for the next mouse move. A hidden window draws no frames.
-        ctx.request_repaint_after(HEARTBEAT);
         let controller = self.controller.clone();
         let mut c = Self::lock(&controller);
         c.window_visible = self.services.window_shown.as_ref().is_none_or(|shown| shown());
+        // A slow heartbeat while the window is shown: a configuration changed by the CLI is
+        // picked up without waiting for the next mouse move. eframe draws a hidden window like any
+        // other when a frame is asked for, so nothing asks for one then. In the first frame the
+        // window is not on screen yet.
+        if c.window_visible || self.frames < FRAMES_BEFORE_HIDING {
+            ctx.request_repaint_after(HEARTBEAT);
+        }
         c.tick();
+        // The rules stand for something else now: a drive or a program may have come back.
+        if self.icons_revision != c.live.resolved_revision {
+            self.icons_revision = c.live.resolved_revision;
+            icons::forget_absent(ctx);
+        }
         for (exe, pixels, icon) in c.live.icons.drain(..) {
             icons::store_app_icon(ctx, &exe, pixels, icon.as_ref());
         }
+        // Messages wait in the controller until somebody can see them: a toast lasts seconds, and
+        // the window may be hidden for days.
         let now = ctx.input(|input| input.time);
-        for (message, error) in c.live.notices.drain(..) {
-            // The same message twice in a row shows once, with a fresh timer.
-            self.toasts.retain(|toast| toast.message != message);
-            self.toasts.push(Toast { message, error, expires_at: now + TOAST_SECONDS });
+        if c.window_visible && !self.start_hidden && !self.is_minimized(ctx) {
+            for (message, error) in c.live.notices.drain(..) {
+                // The same message twice in a row shows once, with a fresh timer.
+                self.toasts.retain(|toast| toast.message != message);
+                self.toasts.push(Toast { message, error, expires_at: now + TOAST_SECONDS });
+            }
         }
         if let Some(show) = &self.services.show_enabled {
             show(c.enabled());
@@ -330,6 +361,13 @@ impl App {
                 }
                 None => self.quitting = true,
             }
+        }
+    }
+
+    fn is_minimized(&self, ctx: &egui::Context) -> bool {
+        match &self.services.window_minimized {
+            Some(minimized) => minimized(),
+            None => ctx.input(|input| input.viewport().minimized == Some(true)),
         }
     }
 
@@ -417,7 +455,7 @@ impl App {
             ui.add_space(t.space.pad_panel);
             let on = c.enabled();
             if widgets::switch(ui, on, tr("Split tunneling")).clicked() {
-                c.run(commands::SPLIT_SET_ENABLED, Value::Null);
+                c.toggle_enabled();
             }
             let ink = if on { t.text.normal } else { t.text.faint };
             ui.label(RichText::new(tr("Split tunneling")).family(theme::semibold()).color(ink));

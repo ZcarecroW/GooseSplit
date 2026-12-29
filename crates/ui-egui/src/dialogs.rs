@@ -4,10 +4,11 @@
 //! fixed height. Escape or a click beside the dialog cancels, Enter takes the primary action
 //! (never one that cannot be taken back).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use egui::{Align, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, vec2};
-use goosesplit_core::{RuleKind, TunnelChoice, UpdateMode};
+use goosesplit_core::{ProfileId, RuleKind, TunnelChoice, UpdateMode, target_key};
 use goosesplit_engine::commands;
 use goosesplit_splitdrv::{AdapterKind, DriverState};
 use serde_json::{Value, json};
@@ -26,8 +27,6 @@ use crate::{APP_NAME, PROJECT_URL};
 const LIST_HEIGHT: f32 = 340.0;
 /// Width of the two "add" dialogs, which hold a list of paths.
 const WIDE: f32 = 560.0;
-/// Folder of Windows' own packaged components, which are no use as rules.
-const SYSTEM_APPS: &str = r"\windows\systemapps\";
 
 pub enum Dialog {
     /// Pick a running app to exclude.
@@ -42,6 +41,7 @@ pub enum Dialog {
     },
     Settings,
     RenameProfile {
+        id: ProfileId,
         name: String,
     },
     /// The connection test and its outcome.
@@ -124,6 +124,11 @@ struct PickRow<'a> {
 fn pick_row(ui: &mut Ui, t: &Tokens, c: &Controller, row: &PickRow<'_>) -> egui::Response {
     let sense = if row.enabled { Sense::click() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), t.size.row_tall), sense);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, row.enabled, row.picked, row.name));
+    // The list may hold hundreds of apps, and drawing a row asks Windows for its icon.
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
     let fill = match (row.picked, response.hovered() && row.enabled) {
         (true, true) => t.state.selected_hover,
         (true, false) => t.state.selected,
@@ -147,13 +152,17 @@ fn pick_row(ui: &mut Ui, t: &Tokens, c: &Controller, row: &PickRow<'_>) -> egui:
     ui.painter().galley(egui::pos2(left, top), name, ink);
     ui.painter().galley(second_at, second, t.text.faint);
     ui.painter().galley(egui::pos2(rect.right() - t.space.item - note.size().x, rect.center().y - note.size().y / 2.0), note, t.text.faint);
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, row.enabled, row.picked, row.name));
     response
 }
 
+/// Whether one of `texts` contains `search`, which is in lower case already.
 fn matches(search: &str, texts: &[&str]) -> bool {
-    let search = search.trim().to_lowercase();
-    search.is_empty() || texts.iter().any(|text| text.to_lowercase().contains(&search))
+    search.is_empty() || texts.iter().any(|text| text.to_lowercase().contains(search))
+}
+
+/// The keys (see [`target_key`]) of what the active profile's rules of this kind name.
+fn taken(c: &Controller, kind: RuleKind) -> HashSet<String> {
+    c.session.document().active_profile().rules.iter().filter(|rule| rule.kind == kind).map(|rule| target_key(&rule.target)).collect()
 }
 
 pub fn show(app: &mut App, c: &mut Controller, ctx: &egui::Context, t: &Tokens) {
@@ -162,7 +171,7 @@ pub fn show(app: &mut App, c: &mut Controller, ctx: &egui::Context, t: &Tokens) 
         Dialog::AddRunning { search, picked } => add_running(c, ctx, t, search, picked),
         Dialog::AddStore { search, picked } => add_store(c, ctx, t, search, picked),
         Dialog::Settings => settings(app, c, ctx, t),
-        Dialog::RenameProfile { name } => rename_profile(c, ctx, t, name),
+        Dialog::RenameProfile { id, name } => rename_profile(c, ctx, t, *id, name),
         Dialog::Test => test(c, ctx, t),
         Dialog::About => about(app, ctx, t),
         Dialog::RemoveDriver => remove_driver(c, ctx, t),
@@ -175,9 +184,10 @@ pub fn show(app: &mut App, c: &mut Controller, ctx: &egui::Context, t: &Tokens) 
 
 fn add_running(c: &mut Controller, ctx: &egui::Context, t: &Tokens, search: &mut String, picked: &mut Option<PathBuf>) -> bool {
     let apps = c.live.running_apps.ready().cloned();
-    let rules = c.session.document().active_profile().rules.clone();
-    let taken = |exe: &std::path::Path| rules.iter().any(|rule| rule.same_target(RuleKind::Exe, &exe.to_string_lossy()));
+    let taken = taken(c, RuleKind::Exe);
     let mut double_clicked = false;
+    // The picked app can be added only while the search still lists it.
+    let mut picked_listed = false;
     let outcome = frame(ctx, t, "add-running", tr("Add a running app"), WIDE, |ui| {
         ui.horizontal(|ui| {
             let refresh = t.size.control_md + t.space.item;
@@ -194,17 +204,19 @@ fn add_running(c: &mut Controller, ctx: &egui::Context, t: &Tokens, search: &mut
                     ui.label(RichText::new(tr("Looking for running apps…")).color(t.text.faint));
                     return;
                 };
+                let search = search.trim().to_lowercase();
                 let mut background_header = false;
                 for app in apps
                     .iter()
-                    .filter(|app| matches(search, &[&app.name, &app.exe.to_string_lossy(), app.window_title.as_deref().unwrap_or_default()]))
+                    .filter(|app| matches(&search, &[&app.name, &app.exe.to_string_lossy(), app.window_title.as_deref().unwrap_or_default()]))
                 {
                     if !app.has_window && !background_header {
                         background_header = true;
                         ui.add_space(t.space.item);
                         ui.label(RichText::new(tr("Background processes")).size(t.font.caption).color(t.text.faint));
                     }
-                    let exists = taken(&app.exe);
+                    let path = app.exe.to_string_lossy();
+                    let exists = taken.contains(&target_key(&path));
                     let note = if exists {
                         tr("Already added").to_owned()
                     } else if app.instances > 1 {
@@ -212,18 +224,18 @@ fn add_running(c: &mut Controller, ctx: &egui::Context, t: &Tokens, search: &mut
                     } else {
                         String::new()
                     };
-                    let path = app.exe.to_string_lossy();
                     let is_picked = picked.as_deref() == Some(app.exe.as_path());
                     let row = PickRow { exe: Some(&app.exe), name: &app.name, second: &path, note: &note, picked: is_picked, enabled: !exists };
                     let response = pick_row(ui, t, c, &row);
                     if response.clicked() {
                         *picked = Some(app.exe.clone());
                     }
+                    picked_listed |= !exists && picked.as_ref() == Some(&app.exe);
                     double_clicked |= response.double_clicked();
                 }
             },
         );
-        footer(ui, t, &[(tr("Cancel"), Variant::Ghost, true), (tr("Add"), Variant::Primary, picked.is_some())], true).map(|index| index == 1)
+        footer(ui, t, &[(tr("Cancel"), Variant::Ghost, true), (tr("Add"), Variant::Primary, picked_listed)], true).map(|index| index == 1)
     });
     let confirm = matches!(outcome, Outcome::Confirm) || double_clicked;
     if confirm && let Some(exe) = picked.as_ref() {
@@ -236,8 +248,9 @@ fn add_running(c: &mut Controller, ctx: &egui::Context, t: &Tokens, search: &mut
 
 fn add_store(c: &mut Controller, ctx: &egui::Context, t: &Tokens, search: &mut String, picked: &mut Option<String>) -> bool {
     let apps = c.live.store_apps.ready().cloned();
-    let rules = c.session.document().active_profile().rules.clone();
+    let taken = taken(c, RuleKind::StoreApp);
     let mut double_clicked = false;
+    let mut picked_listed = false;
     let outcome = frame(ctx, t, "add-store", tr("Add a Store app"), WIDE, |ui| {
         widgets::search_field(ui, search, tr("Search Store apps"), ui.available_width()).request_focus_once(ui);
         egui::ScrollArea::vertical().id_salt("store").max_height(LIST_HEIGHT).min_scrolled_height(LIST_HEIGHT).auto_shrink([false, false]).show(
@@ -248,10 +261,9 @@ fn add_store(c: &mut Controller, ctx: &egui::Context, t: &Tokens, search: &mut S
                     ui.label(RichText::new(tr("Looking for installed Store apps…")).color(t.text.faint));
                     return;
                 };
-                // Windows' own components (file pickers, the lock screen) are packaged too; they are not apps to exclude.
-                let listed = apps.iter().filter(|app| !app.install_dir.to_string_lossy().to_lowercase().contains(SYSTEM_APPS));
-                for app in listed.filter(|app| matches(search, &[&app.display_name, &app.family_name])) {
-                    let exists = rules.iter().any(|rule| rule.same_target(RuleKind::StoreApp, &app.family_name));
+                let search = search.trim().to_lowercase();
+                for app in apps.iter().filter(|app| matches(&search, &[&app.display_name, &app.family_name])) {
+                    let exists = taken.contains(&target_key(&app.family_name));
                     let note = if exists { tr("Already added").to_owned() } else { trn("{n} program", "{n} programs", app.exes.len()) };
                     let is_picked = picked.as_deref() == Some(app.family_name.as_str());
                     let exe = app.exes.first().map(PathBuf::as_path);
@@ -260,6 +272,7 @@ fn add_store(c: &mut Controller, ctx: &egui::Context, t: &Tokens, search: &mut S
                     if response.clicked() {
                         *picked = Some(app.family_name.clone());
                     }
+                    picked_listed |= !exists && picked.as_ref() == Some(&app.family_name);
                     double_clicked |= response.double_clicked();
                 }
             },
@@ -269,7 +282,7 @@ fn add_store(c: &mut Controller, ctx: &egui::Context, t: &Tokens, search: &mut S
                 .size(t.font.caption)
                 .color(t.text.faint),
         );
-        footer(ui, t, &[(tr("Cancel"), Variant::Ghost, true), (tr("Add"), Variant::Primary, picked.is_some())], true).map(|index| index == 1)
+        footer(ui, t, &[(tr("Cancel"), Variant::Ghost, true), (tr("Add"), Variant::Primary, picked_listed)], true).map(|index| index == 1)
     });
     let confirm = matches!(outcome, Outcome::Confirm) || double_clicked;
     if confirm && let Some(family) = picked.as_ref() {
@@ -366,7 +379,7 @@ fn settings_body(
         };
         // Switching it off is always possible.
         if setting_switch(ui, t, !unsafe_here || settings.autostart, settings.autostart, tr("Start with Windows"), note) {
-            c.run(commands::SETTINGS_SET_AUTOSTART, Value::Null);
+            c.run(commands::SETTINGS_SET_AUTOSTART, json!({ "enabled": !settings.autostart }));
         }
         if setting_switch(
             ui,
@@ -376,7 +389,7 @@ fn settings_body(
             tr("Start in the notification area"),
             tr("When it starts with Windows, the window stays hidden until you open it from the icon."),
         ) {
-            c.run(commands::SETTINGS_SET_START_MINIMIZED, Value::Null);
+            c.run(commands::SETTINGS_SET_START_MINIMIZED, json!({ "enabled": !settings.start_minimized }));
         }
 
         // A preference of this window, not configuration: no engine command, no undo step.
@@ -407,7 +420,7 @@ fn settings_body(
             }
         }
         let (tone, text) = update_summary(c, settings.updates);
-        widgets::status_dot(ui, tone, &text);
+        widgets::status_note(ui, tone, &text);
         ui.horizontal(|ui| {
             let busy = c.live.update.busy();
             if ui.add_enabled_ui(!busy, |ui| widgets::button_with_icon(ui, Icon::Refresh, tr("Check now"), Variant::Secondary)).inner.clicked() {
@@ -437,7 +450,7 @@ fn settings_body(
 
         heading(ui, t, tr("Driver"));
         let (tone, text) = driver_summary(c);
-        widgets::status_dot(ui, tone, &text);
+        widgets::status_note(ui, tone, &text);
         let version = trf("Mullvad split tunnel driver {version}, used unchanged", &[("version", &goosesplit_splitdrv::service::DRIVER_VERSION)]);
         ui.label(RichText::new(version).size(t.font.caption).color(t.text.faint));
         ui.horizontal(|ui| {
@@ -486,7 +499,7 @@ fn remove_driver(c: &mut Controller, ctx: &egui::Context, t: &Tokens) -> bool {
     matches!(outcome, Outcome::Open)
 }
 
-fn rename_profile(c: &mut Controller, ctx: &egui::Context, t: &Tokens, name: &mut String) -> bool {
+fn rename_profile(c: &mut Controller, ctx: &egui::Context, t: &Tokens, profile: ProfileId, name: &mut String) -> bool {
     let outcome = frame(ctx, t, "rename-profile", tr("Rename profile"), t.size.dialog_width, |ui| {
         let label = ui.label(RichText::new(tr("Name")).size(t.font.label).color(t.text.muted)).id;
         let id = ui.make_persistent_id("profile-name");
@@ -495,7 +508,7 @@ fn rename_profile(c: &mut Controller, ctx: &egui::Context, t: &Tokens, name: &mu
             .map(|index| index == 1)
     });
     if matches!(outcome, Outcome::Confirm) {
-        c.run(commands::PROFILE_RENAME, json!({ "name": name }));
+        c.run(commands::PROFILE_RENAME, json!({ "id": profile, "name": name }));
     }
     matches!(outcome, Outcome::Open)
 }
@@ -520,7 +533,7 @@ fn test(c: &mut Controller, ctx: &egui::Context, t: &Tokens) -> bool {
         match ready {
             None => {}
             Some(result) if result.split() => {
-                widgets::status_dot(ui, Some(Tone::Good), tr("Split tunneling works: excluded apps leave another way."))
+                widgets::status_note(ui, Some(Tone::Good), tr("Split tunneling works: excluded apps leave another way."))
             }
             Some(result) if result.normal.is_ok() && result.normal == result.excluded => {
                 let why = if c.live.status.tunnel.is_none() {
@@ -530,9 +543,9 @@ fn test(c: &mut Controller, ctx: &egui::Context, t: &Tokens) -> bool {
                 } else {
                     tr("Both addresses are the same: excluded apps are not leaving another way.")
                 };
-                widgets::status_dot(ui, Some(Tone::Warn), why);
+                widgets::status_note(ui, Some(Tone::Warn), why);
             }
-            Some(_) => widgets::status_dot(ui, Some(Tone::Bad), tr("The test could not be completed.")),
+            Some(_) => widgets::status_note(ui, Some(Tone::Bad), tr("The test could not be completed.")),
         }
         let running = matches!(result, Loadable::Loading);
         footer(ui, t, &[(tr("Test again"), Variant::Secondary, !running), (tr("Close"), Variant::Primary, true)], true).map(|index| {

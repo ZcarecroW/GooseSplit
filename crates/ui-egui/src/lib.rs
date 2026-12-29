@@ -7,7 +7,7 @@
 //! - `menus`: the menu catalog and the shortcuts, over the engine's command ids.
 //! - `i18n`: `tr("English text")`.
 //! - `controller`: the app without a window: configuration, saving, the backend.
-//! - `backend`: the driver agent and the worker thread behind the window.
+//! - `backend`: the driver agent and the threads behind the window.
 //! - `app`: the window's state and frame; `rules`, `dock` and `dialogs` are its parts.
 #![forbid(unsafe_code)]
 #![cfg(windows)]

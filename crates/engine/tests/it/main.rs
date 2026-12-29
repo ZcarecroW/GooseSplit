@@ -36,7 +36,7 @@ fn a_command_without_an_id_acts_on_the_selection_and_the_selection_never_dangles
 fn a_script_that_names_a_rule_needs_no_selection() {
     let mut session = Session::default();
     let first = add(&mut session, r"C:\first.exe");
-    let second = add(&mut session, r"C:\second.exe");
+    let second = add(&mut session, r"C:\second.exe");
     session.execute(commands::RULE_SELECT, &Value::Null).unwrap();
     assert_eq!(session.selected(), None);
     // Without an id the commands are disabled; with one they run.
@@ -165,12 +165,58 @@ fn every_catalog_command_survives_hostile_parameters() {
     for spec in catalog() {
         for params in &hostile {
             let _ = session.execute(spec.id, params);
+            // A name the command does not know is refused before its value is looked at: pass the
+            // values under the names it does know, too.
+            if let Value::Object(all) = params {
+                let known = all.iter().filter(|(name, _)| spec.keys.contains(&name.as_str()));
+                let _ = session.execute(spec.id, &known.map(|(name, value)| (name.clone(), value.clone())).collect());
+            }
         }
     }
     assert_eq!(session.execute("no.such.command", &Value::Null), Err(CommandError::Unknown("no.such.command".to_owned())));
     // Whatever the sweep did, the configuration is still one that saves and loads.
     let bytes = session.save().unwrap();
     assert_eq!(Session::load(&bytes).unwrap().document(), session.document());
+}
+
+#[test]
+fn wrong_parameters_are_refused_instead_of_running_the_command_with_its_defaults() {
+    let mut session = Session::default();
+    let rule = add(&mut session, r"C:\a\only.exe");
+    session.execute(commands::PROFILE_ADD, &json!({ "activate": false })).unwrap();
+    let before = session.document().clone();
+    for params in [json!(false), json!([3]), json!("id")] {
+        assert!(matches!(session.execute(commands::SPLIT_SET_ENABLED, &params), Err(CommandError::NotAnObject { .. })), "{params}");
+    }
+    // `rule.add` calls it `profile`, `profile.remove` calls it `id`.
+    for (id, params) in [(commands::PROFILE_REMOVE, json!({ "profile": 3 })), (commands::SPLIT_SET_ENABLED, json!({ "enable": false }))] {
+        assert!(matches!(session.execute(id, &params), Err(CommandError::UnknownParam { .. })), "{id}");
+    }
+    for (id, params) in [
+        (commands::PROFILE_REMOVE, json!({ "id": null })),
+        (commands::RULE_SELECT, json!({ "id": rule.to_string() })),
+        (commands::PROFILE_ADD, json!({ "name": 7 })),
+        (commands::PROFILE_DUPLICATE, json!({ "name": 7 })),
+        (commands::RULE_ADD, json!({ "kind": "exe", "target": r"C:\b.exe", "name": 7 })),
+    ] {
+        assert!(matches!(session.execute(id, &params), Err(CommandError::BadParam { .. })), "{id}");
+    }
+    assert_eq!(session.document(), &before);
+    assert_eq!(session.selected().map(|id| id.0), Some(rule));
+    // A wrong name is reported as such, also where the command could not run anyway.
+    session.execute(commands::RULE_SELECT, &json!({ "id": null })).unwrap();
+    assert_eq!(session.selected(), None);
+    assert!(matches!(session.execute(commands::RULE_REMOVE, &json!({ "rule": rule })), Err(CommandError::UnknownParam { .. })));
+}
+
+#[test]
+fn the_described_parameters_are_the_accepted_ones() {
+    for spec in catalog() {
+        let list = spec.params.trim_start_matches('{').split('}').next().unwrap();
+        let described: Vec<&str> =
+            list.split(',').map(|part| part.split(['?', ':']).next().unwrap().trim()).filter(|name| !name.is_empty()).collect();
+        assert_eq!(described, spec.keys, "{}", spec.id);
+    }
 }
 
 #[test]

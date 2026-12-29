@@ -19,6 +19,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag }}
+      # Installed apps download a published release's files: they are never replaced. Checked
+      # before the long build, and again right before the upload.
+      - name: Refuse a tag that is already published
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          $draft = gh release view $env:TAG --json isDraft --jq .isDraft 2>$null
+          if ($LASTEXITCODE -eq 0 -and $draft -ne 'true') { throw "The release $env:TAG is already published. Bump the version." }
+          exit 0 # gh's exit code for "no such release" is not a failure here
       - name: Update Rust
         run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
       - name: Gate
@@ -35,9 +46,11 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           $files = Get-ChildItem dist -File | ForEach-Object FullName
-          gh release view $env:TAG 2>$null
+          $draft = gh release view $env:TAG --json isDraft --jq .isDraft 2>$null
           if ($LASTEXITCODE -ne 0) {
             gh release create $env:TAG --draft --title $env:TAG --notes "Unsigned build. Windows SmartScreen warns on first start. See README.md." @files
+          } elseif ($draft -ne 'true') {
+            throw "The release $env:TAG is already published. Bump the version."
           } else {
             gh release upload $env:TAG --clobber @files
           }

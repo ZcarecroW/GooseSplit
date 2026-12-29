@@ -14,12 +14,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::driver::{self, Addresses, Device, Event, OpenError, State, Waited};
 use crate::net::{self, Adapter, TunnelSelector};
 use crate::paths::{self, Volumes};
-use crate::service::{self, ServiceState};
+use crate::service::{self, ServiceError, ServiceState};
 use crate::win::{self, Handle};
 use crate::{is_elevated, sublayers};
 
@@ -29,6 +29,10 @@ const LOG_LINES: usize = 500;
 const POLL: Duration = Duration::from_secs(5);
 /// After a failure the driver is tried again this often.
 const RETRY: Duration = Duration::from_secs(10);
+/// The device paths of an unchanged plan are looked up again this often: a link, a drive letter
+/// or a network share behind them may have changed. Not on every pass, because each lookup opens
+/// the program's file, and a folder rule can stand for thousands.
+const LOOK_UP_AGAIN: Duration = Duration::from_secs(60);
 
 /// What the user wants.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -130,9 +134,18 @@ impl Shared {
     }
 
     fn update(&self, change: impl FnOnce(&mut Status)) {
-        change(&mut self.lock());
-        self.generation.fetch_add(1, Ordering::Relaxed);
-        (self.wake)();
+        self.update_if(|status| {
+            change(status);
+            true
+        });
+    }
+
+    /// Like [`Shared::update`], but nobody is told when `change` says it changed nothing.
+    fn update_if(&self, change: impl FnOnce(&mut Status) -> bool) {
+        if change(&mut self.lock()) {
+            self.generation.fetch_add(1, Ordering::Relaxed);
+            (self.wake)();
+        }
     }
 
     fn log(&self, level: LogLevel, text: impl Into<String>) {
@@ -236,20 +249,106 @@ impl Attached {
     }
 }
 
+/// An adapter on which this agent cleared "ignore default routes" for one address family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenedRoute {
+    if_index: u32,
+    v6: bool,
+    /// The VPN connections (interface indexes) the flag was set for. Once all of them have ended,
+    /// Windows has cleared the flag itself.
+    owners: Vec<u32>,
+}
+
+/// The connections Windows ignores the default routes of other adapters for: those of its own
+/// VPN client, whether or not one of them is the selected tunnel. Without any, the tunnel is all
+/// there is to go by.
+fn route_owners(adapters: &[Adapter], tunnel: &Adapter) -> Vec<u32> {
+    let windows_vpns: Vec<u32> = adapters.iter().filter(|adapter| adapter.windows_vpn).map(|adapter| adapter.if_index).collect();
+    if windows_vpns.is_empty() { vec![tunnel.if_index] } else { windows_vpns }
+}
+
+/// The routes (adapter, IPv6?) that connections moved to `internet` use, given the addresses the
+/// driver gets. Its IPv4 address in IPv6 form travels on IPv4 routes, so the IPv6 ones stay closed.
+fn needed_routes(internet: &Adapter, addresses: &Addresses) -> Vec<(u32, bool)> {
+    let v4 = addresses.internet_v4.is_some();
+    let v6 = addresses.internet_v6.is_some_and(|ip| ip.to_ipv4_mapped().is_none());
+    [(v4, false), (v6, true)].into_iter().filter(|(used, _)| *used).map(|(_, v6)| (internet.if_index, v6)).collect()
+}
+
+/// Splits the opened routes into those to keep open and those to close again. A route whose VPN
+/// connections have all ended is in neither: closing it now would cut the adapter off.
+fn settle_routes(opened: Vec<OpenedRoute>, needed: &[(u32, bool)], adapters: &[Adapter]) -> (Vec<OpenedRoute>, Vec<OpenedRoute>) {
+    opened
+        .into_iter()
+        .filter(|route| adapters.iter().any(|adapter| route.owners.contains(&adapter.if_index)))
+        .partition(|route| needed.contains(&(route.if_index, route.v6)))
+}
+
+/// The plan's programs as the driver names them.
+struct Programs {
+    device_paths: Vec<OsString>,
+    /// Programs without a device path, with the reason.
+    skipped: Vec<(PathBuf, String)>,
+    looked_up: Instant,
+}
+
+impl Programs {
+    fn look_up(exes: &[PathBuf]) -> Self {
+        let (mut device_paths, mut skipped) = (Vec::new(), Vec::new());
+        for exe in exes {
+            match paths::device_path(exe) {
+                Ok(path) => device_paths.push(path),
+                Err(error) => skipped.push((exe.clone(), error.to_string())),
+            }
+        }
+        device_paths.sort();
+        device_paths.dedup();
+        Self { device_paths, skipped, looked_up: Instant::now() }
+    }
+}
+
+/// Takes the requests for a pass that follow each other in the inbox, so that one pass answers
+/// them all: a VPN that connects is reported many times over. Returns whether one of them came
+/// from the user, and the first other request, which was taken out too and is next in turn.
+fn fold_passes(inbox: &Receiver<Request>) -> (bool, Option<Request>) {
+    let mut asked = false;
+    loop {
+        match inbox.try_recv() {
+            Ok(Request::Refresh) => asked = true,
+            Ok(Request::NetworkChanged) => {}
+            Ok(other) => return (asked, Some(other)),
+            Err(_) => return (asked, None),
+        }
+    }
+}
+
+/// Stores `value` and says whether it is a new one.
+fn replace<T: PartialEq>(slot: &mut T, value: T) -> bool {
+    let changed = *slot != value;
+    *slot = value;
+    changed
+}
+
 struct Worker {
     driver_file: PathBuf,
     shared: Arc<Shared>,
     requests: Sender<Request>,
     plan: Plan,
+    /// The plan's programs, until they have to be looked up again.
+    programs: Option<Programs>,
+    /// When the driver and the network are looked at next, whatever else happens until then.
+    next_pass: Instant,
     attached: Option<Attached>,
     /// What the driver was last told, to tell it only about changes.
     applied_paths: Vec<OsString>,
     applied_addresses: Option<Addresses>,
     excluded: BTreeMap<u32, ExcludedProcess>,
     volumes: Volumes,
-    /// Adapters (index, IPv6?) on which this agent cleared "ignore default routes", to set it
-    /// again when nothing is excluded any more.
-    opened_routes: Vec<(u32, bool)>,
+    /// Where this agent cleared "ignore default routes", to set it again when nothing is excluded
+    /// any more.
+    opened_routes: Vec<OpenedRoute>,
+    /// Whether the file of a driver that was running already has been checked.
+    file_checked: bool,
     /// The last failure that was logged, so a problem that stays is reported once.
     last_failure: Option<String>,
     /// The same for a default route that could not be made usable, which is tried on every pass.
@@ -263,12 +362,15 @@ impl Worker {
             shared,
             requests,
             plan: Plan::default(),
+            programs: None,
+            next_pass: Instant::now(),
             attached: None,
             applied_paths: Vec::new(),
             applied_addresses: None,
             excluded: BTreeMap::new(),
             volumes: Volumes::load(),
             opened_routes: Vec::new(),
+            file_checked: false,
             last_failure: None,
             last_route_failure: None,
         }
@@ -278,31 +380,44 @@ impl Worker {
         let _watch = net::Watch::start(self.requests.clone(), Request::NetworkChanged);
         self.shared.update(|status| status.elevated = is_elevated());
         self.sync();
+        let mut next_request = None;
         loop {
-            let wait = if matches!(self.shared.lock().driver, DriverState::Failed(_)) { RETRY } else { POLL };
-            let request = match inbox.recv_timeout(wait) {
-                Ok(request) => request,
-                Err(RecvTimeoutError::Timeout) => Request::Refresh,
-                Err(RecvTimeoutError::Disconnected) => Request::Shutdown,
+            let request = match next_request.take() {
+                Some(request) => Ok(request),
+                None => inbox.recv_timeout(self.next_pass.saturating_duration_since(Instant::now())),
             };
             match request {
-                Request::Plan(plan) => {
+                // The pass is due: see below.
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) | Ok(Request::Shutdown) => break,
+                Ok(Request::Plan(plan)) => {
                     if plan != self.plan {
                         self.plan = plan;
+                        self.programs = None;
                         self.sync();
                     }
                 }
-                Request::Refresh | Request::NetworkChanged => self.sync(),
-                Request::Install => {
+                Ok(request @ (Request::Refresh | Request::NetworkChanged)) => {
+                    let (asked, other) = fold_passes(inbox);
+                    next_request = other;
+                    if asked || matches!(request, Request::Refresh) {
+                        self.programs = None;
+                    }
+                    self.sync();
+                }
+                Ok(Request::Install) => {
                     self.install();
                     self.shared.update(|status| status.actions_done += 1);
                 }
-                Request::Remove => {
+                Ok(Request::Remove) => {
                     self.remove();
                     self.shared.update(|status| status.actions_done += 1);
                 }
-                Request::Event(event) => self.on_event(event),
-                Request::Shutdown => break,
+                Ok(Request::Event(event)) => self.on_event(event),
+            }
+            // Also after a request: driver events can come so often that the inbox is never quiet.
+            if Instant::now() >= self.next_pass {
+                self.sync();
             }
         }
         self.release();
@@ -314,6 +429,7 @@ impl Worker {
             self.last_failure = Some(text.clone());
         }
         self.shared.update(|status| status.driver = DriverState::Failed(text));
+        self.next_pass = Instant::now() + RETRY;
     }
 
     fn install(&mut self) {
@@ -332,21 +448,22 @@ impl Worker {
         }
     }
 
-    /// Lets excluded apps reach the internet through `internet`: clears "ignore default routes"
-    /// where Windows set it for the VPN, and remembers where, to set it again later.
-    fn open_routes(&mut self, internet: &Adapter, tunnel: &Adapter) {
-        let families = [
-            (false, internet.ipv4.is_some() && internet.gateway_v4, tunnel.gateway_v4),
-            (true, internet.ipv6.is_some() && internet.gateway_v6, tunnel.gateway_v6),
-        ];
-        for (v6, usable, tunnel_is_default) in families {
-            let key = (internet.if_index, v6);
-            match net::default_routes_ignored(internet.if_index, v6) {
-                Ok(true) if usable => match net::set_default_routes_ignored(internet.if_index, v6, false) {
+    /// Lets excluded apps reach the internet through the `needed` routes of `internet`: clears
+    /// "ignore default routes" where Windows set it for the VPN, and remembers where, to set it
+    /// again later.
+    fn open_routes(&mut self, needed: &[(u32, bool)], internet: &Adapter, tunnel: &Adapter, adapters: &[Adapter]) {
+        for &(if_index, v6) in needed {
+            let route = OpenedRoute { if_index, v6, owners: route_owners(adapters, tunnel) };
+            let known = self.opened_routes.iter().position(|opened| (opened.if_index, opened.v6) == (if_index, v6));
+            let tunnel_is_default = if v6 { tunnel.gateway_v6 } else { tunnel.gateway_v4 };
+            match net::default_routes_ignored(if_index, v6) {
+                Ok(true) => match net::set_default_routes_ignored(if_index, v6, false) {
                     Ok(()) => {
-                        if !self.opened_routes.contains(&key) {
-                            self.opened_routes.push(key);
+                        // Windows set it again, so for a connection that may be new.
+                        if let Some(known) = known {
+                            self.opened_routes.remove(known);
                         }
+                        self.opened_routes.push(route);
                         self.last_route_failure = None;
                         let family = if v6 { "IPv6" } else { "IPv4" };
                         self.shared
@@ -363,21 +480,21 @@ impl Worker {
                 // Already clear although a Windows VPN connection with a default route is up:
                 // Windows always sets the flag for those, so an earlier run of this app that did
                 // not end in an orderly way cleared it. Take it over, to set it again on the way out.
-                Ok(false) if usable && tunnel.windows_vpn && tunnel_is_default && !self.opened_routes.contains(&key) => self.opened_routes.push(key),
+                Ok(false) if tunnel.windows_vpn && tunnel_is_default && known.is_none() => self.opened_routes.push(route),
                 _ => {}
             }
         }
     }
 
-    /// Puts "ignore default routes" back where this agent cleared it, except on `keep`. Only
-    /// while a tunnel is up: without one Windows has cleared the flag itself, and setting it
-    /// would cut the adapter off.
-    fn close_routes(&mut self, keep: Option<u32>, tunnel_up: bool) {
-        let (kept, closing): (Vec<_>, Vec<_>) = self.opened_routes.drain(..).partition(|(index, _)| Some(*index) == keep);
+    /// Puts "ignore default routes" back where this agent cleared it, except on the `needed`
+    /// routes. Only while the VPN connection it was set for is up, whichever tunnel is selected:
+    /// after that Windows has cleared the flag itself, and setting it would cut the adapter off.
+    fn close_routes(&mut self, needed: &[(u32, bool)], adapters: &[Adapter]) {
+        let (kept, closing) = settle_routes(std::mem::take(&mut self.opened_routes), needed, adapters);
         self.opened_routes = kept;
-        for (index, v6) in closing {
-            if tunnel_up && let Err(error) = net::set_default_routes_ignored(index, v6, true) {
-                self.shared.log(LogLevel::Warning, format!("Could not restore \"ignore default routes\" on adapter {index}: {error}"));
+        for OpenedRoute { if_index, v6, .. } in closing {
+            if let Err(error) = net::set_default_routes_ignored(if_index, v6, true) {
+                self.shared.log(LogLevel::Warning, format!("Could not restore \"ignore default routes\" on adapter {if_index}: {error}"));
             }
         }
     }
@@ -386,7 +503,7 @@ impl Worker {
     /// [`driver::reset_before_unload`] to say: having nothing to let go of does not mean so.
     fn release(&mut self) {
         let adapters = net::adapters().unwrap_or_default();
-        self.close_routes(None, net::pick_tunnel(&adapters, &self.plan.tunnel).is_some());
+        self.close_routes(&[], &adapters);
         self.forget();
         let Some(attached) = self.attached.take() else { return };
         let reset = attached.device.reset();
@@ -402,6 +519,7 @@ impl Worker {
 
     /// Forgets what the driver was told and what it reported: it starts afresh.
     fn forget(&mut self) {
+        self.programs = None;
         self.applied_paths.clear();
         self.applied_addresses = None;
         self.excluded.clear();
@@ -435,8 +553,19 @@ impl Worker {
     /// Opens the driver and takes it to *Ready*.
     fn attach(&mut self) -> Result<(), String> {
         if service::state().map_err(|error| error.to_string())? != ServiceState::Running {
-            service::start().map_err(|error| format!("The driver could not be started: {error}"))?;
+            service::start(&self.driver_file).map_err(|error| format!("The driver could not be started: {error}"))?;
+        } else if !self.file_checked && matches!(service::verify_installed(), Err(ServiceError::WrongFile(_))) {
+            // Left loaded by a version of the app that shipped another one. Not worth unloading
+            // it for: the next start of the service replaces the file.
+            self.shared.log(
+                LogLevel::Warning,
+                format!(
+                    "The running split tunnel driver is not version {}, which this version of GooseSplit ships. That one is used after the next restart of Windows.",
+                    service::DRIVER_VERSION
+                ),
+            );
         }
+        self.file_checked = true;
         sublayers::ensure().map_err(|error| error.to_string())?;
         let device = Device::open().map_err(|error| match error {
             OpenError::InUse => "Another program is using the split tunnel driver (is GooseSplit already running?).".to_owned(),
@@ -497,7 +626,7 @@ impl Worker {
             self.shared.log(LogLevel::Info, format!("Direct connection: {} ({})", adapter.name, describe(adapter)));
         }
 
-        let driver = self.sync_driver(tunnel.as_ref(), internet.as_ref());
+        let driver = self.sync_driver(tunnel.as_ref(), internet.as_ref(), &adapters);
         let driver = match driver {
             Ok(state) => {
                 self.last_failure = None;
@@ -511,18 +640,26 @@ impl Worker {
                 DriverState::Failed(text)
             }
         };
+        self.next_pass = Instant::now() + if matches!(driver, DriverState::Failed(_)) { RETRY } else { POLL };
         let excluded: Vec<ExcludedProcess> = self.excluded.values().cloned().collect();
-        self.shared.update(|status| {
-            status.elevated = is_elevated();
-            status.adapters = adapters;
-            status.tunnel = tunnel;
-            status.internet = internet;
-            status.driver = driver;
-            status.excluded = excluded;
+        let skipped = self.programs.as_ref().map(|programs| programs.skipped.clone()).unwrap_or_default();
+        // Most passes find everything as it was. The window redraws when it is told of a change.
+        self.shared.update_if(|status| {
+            [
+                replace(&mut status.elevated, is_elevated()),
+                replace(&mut status.adapters, adapters),
+                replace(&mut status.tunnel, tunnel),
+                replace(&mut status.internet, internet),
+                replace(&mut status.driver, driver),
+                replace(&mut status.configured, self.applied_paths.len()),
+                replace(&mut status.skipped, skipped),
+                replace(&mut status.excluded, excluded),
+            ]
+            .contains(&true)
         });
     }
 
-    fn sync_driver(&mut self, tunnel: Option<&Adapter>, internet: Option<&Adapter>) -> Result<DriverState, String> {
+    fn sync_driver(&mut self, tunnel: Option<&Adapter>, internet: Option<&Adapter>, adapters: &[Adapter]) -> Result<DriverState, String> {
         if let Some(owner) = service::foreign_owner() {
             self.release();
             return Ok(DriverState::Conflict(owner.to_owned()));
@@ -543,29 +680,18 @@ impl Worker {
         };
 
         // Which programs. Off, or no rules: an empty configuration.
-        let mut skipped = Vec::new();
-        let mut wanted: Vec<OsString> = Vec::new();
-        if self.plan.enabled {
-            for exe in &self.plan.exes {
-                match paths::device_path(exe) {
-                    Ok(path) => wanted.push(path),
-                    Err(error) => skipped.push((exe.clone(), error.to_string())),
-                }
-            }
+        if !self.plan.enabled {
+            self.programs = None;
+        } else if self.programs.as_ref().is_none_or(|programs| programs.looked_up.elapsed() >= LOOK_UP_AGAIN) {
+            self.programs = Some(Programs::look_up(&self.plan.exes));
         }
-        wanted.sort();
-        wanted.dedup();
+        let wanted = self.programs.as_ref().map(|programs| programs.device_paths.as_slice()).unwrap_or_default();
         if wanted != self.applied_paths {
-            device.set_config(&wanted).map_err(|error| format!("The driver refused the list of programs: {error}"))?;
+            device.set_config(wanted).map_err(|error| format!("The driver refused the list of programs: {error}"))?;
             let programs = if wanted.len() == 1 { "program" } else { "programs" };
             self.shared.log(LogLevel::Info, format!("{} {programs} set to go around the VPN.", wanted.len()));
-            self.applied_paths = wanted;
+            self.applied_paths = wanted.to_vec();
         }
-        let configured = self.applied_paths.len();
-        self.shared.update(|status| {
-            status.configured = configured;
-            status.skipped = skipped;
-        });
 
         // Which addresses. Without a tunnel, or without a way around it, there is nothing to redirect.
         let addresses = match (tunnel, internet) {
@@ -579,15 +705,21 @@ impl Worker {
         // Redirected sockets need a route: see `net::default_routes_ignored`.
         match (tunnel, internet) {
             (Some(tunnel), Some(internet)) if !self.applied_paths.is_empty() => {
-                self.close_routes(Some(internet.if_index), true);
-                self.open_routes(internet, tunnel);
+                let needed = needed_routes(internet, &addresses);
+                self.close_routes(&needed, adapters);
+                self.open_routes(&needed, internet, tunnel, adapters);
             }
-            _ => self.close_routes(None, tunnel.is_some()),
+            _ => self.close_routes(&[], adapters),
         }
 
         match device.state().map_err(|error| error.to_string())? {
             State::Engaged => Ok(DriverState::Engaged),
-            State::Ready => Ok(DriverState::Ready),
+            State::Ready => {
+                // It excludes nothing now. When many programs stop being excluded at once it drops
+                // some of the events that say so, and never repeats them.
+                self.excluded.clear();
+                Ok(DriverState::Ready)
+            }
             State::Zombie => Err("The driver is stuck after a failed reset. Restart Windows.".to_owned()),
             other => {
                 // Someone reset the driver behind our back: start over on the next pass.
@@ -613,6 +745,8 @@ impl Worker {
 
     fn on_event(&mut self, event: Event) {
         match event {
+            // Still in the inbox from before the driver was let go of.
+            Event::Started { .. } if self.attached.is_none() => {}
             Event::Started { pid, reason, image } => {
                 let image = self.dos_path(&image);
                 self.shared.log(LogLevel::Info, format!("Going around the VPN: {} (pid {pid})", image.display()));
@@ -626,13 +760,15 @@ impl Worker {
                 self.shared.log(LogLevel::Error, format!("The driver could not exclude {} (pid {pid}).", image.display()));
             }
             Event::StopFailed { pid, image } => {
+                // Only sent for a process that has ended.
+                self.excluded.remove(&pid);
                 let image = self.dos_path(&image);
                 self.shared.log(LogLevel::Error, format!("The driver could not stop excluding {} (pid {pid}).", image.display()));
             }
             Event::Message { status, text } => self.shared.log(LogLevel::Error, format!("Driver: {text} (status {status:#010x})")),
         }
         let excluded: Vec<ExcludedProcess> = self.excluded.values().cloned().collect();
-        self.shared.update(|status| status.excluded = excluded);
+        self.shared.update_if(|status| replace(&mut status.excluded, excluded));
     }
 }
 
@@ -642,5 +778,71 @@ fn describe(adapter: &Adapter) -> String {
         (Some(v4), None) => v4.to_string(),
         (None, Some(v6)) => v6.to_string(),
         (None, None) => "no address".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::AdapterKind;
+
+    fn adapter(if_index: u32, kind: AdapterKind, windows_vpn: bool) -> Adapter {
+        Adapter {
+            name: format!("adapter {if_index}"),
+            description: String::new(),
+            if_index,
+            kind,
+            ipv4: Some([10, 0, 0, if_index as u8].into()),
+            ipv6: None,
+            gateway_v4: true,
+            gateway_v6: false,
+            metric_v4: 25,
+            windows_vpn,
+        }
+    }
+
+    #[test]
+    fn the_route_flag_is_restored_only_while_the_vpn_it_was_set_for_is_up() {
+        let ethernet = adapter(16, AdapterKind::Ethernet, false);
+        let (goose, tailscale) = (adapter(31, AdapterKind::Vpn, true), adapter(40, AdapterKind::Vpn, false));
+        let all = [ethernet.clone(), goose.clone(), tailscale.clone()];
+        // Whichever VPN is selected as the tunnel, Windows' own one is why the flag was set.
+        assert_eq!(route_owners(&all, &tailscale), [31]);
+        assert_eq!(route_owners(&[ethernet.clone(), tailscale.clone()], &tailscale), [40]);
+        let opened = vec![OpenedRoute { if_index: 16, v6: false, owners: route_owners(&all, &goose) }];
+
+        // It is up and nothing is excluded any more: restored, even if no tunnel is selected.
+        assert_eq!(settle_routes(opened.clone(), &[], &all), (vec![], opened.clone()));
+        // Still needed: kept. The direct adapter changed: restored on the old one.
+        assert_eq!(settle_routes(opened.clone(), &[(16, false)], &all), (opened.clone(), vec![]));
+        assert_eq!(settle_routes(opened.clone(), &[(17, false)], &all), (vec![], opened.clone()));
+        // It has ended, or came back as another interface, while a second VPN is up: forgotten,
+        // needed or not. Setting the flag now would leave the PC without internet access.
+        for adapters in [vec![ethernet.clone(), tailscale.clone()], vec![ethernet, adapter(32, AdapterKind::Vpn, true), tailscale]] {
+            assert_eq!(settle_routes(opened.clone(), &[], &adapters), (vec![], vec![]));
+            assert_eq!(settle_routes(opened.clone(), &[(16, false)], &adapters), (vec![], vec![]));
+        }
+    }
+
+    #[test]
+    fn ipv6_routes_are_opened_only_for_a_real_ipv6_address() {
+        let tunnel = adapter(31, AdapterKind::Vpn, true);
+        let mut internet = adapter(16, AdapterKind::Ethernet, false);
+        internet.ipv6 = Some("2001:db8::20".parse().unwrap());
+        internet.gateway_v6 = true;
+        assert_eq!(needed_routes(&internet, &net::driver_addresses(&tunnel, &internet)), [(16, false)]);
+        internet.ipv4 = None;
+        assert_eq!(needed_routes(&internet, &net::driver_addresses(&tunnel, &internet)), [(16, true)]);
+    }
+
+    #[test]
+    fn one_pass_answers_a_burst_and_other_requests_keep_their_turn() {
+        let (requests, inbox) = mpsc::channel();
+        for request in [Request::NetworkChanged, Request::Refresh, Request::Install, Request::NetworkChanged, Request::Shutdown] {
+            requests.send(request).unwrap();
+        }
+        assert!(matches!(fold_passes(&inbox), (true, Some(Request::Install))));
+        assert!(matches!(fold_passes(&inbox), (false, Some(Request::Shutdown))));
+        assert!(matches!(fold_passes(&inbox), (false, None)));
     }
 }

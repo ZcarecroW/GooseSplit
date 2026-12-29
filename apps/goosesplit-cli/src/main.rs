@@ -53,6 +53,8 @@ enum Command {
     Adapters,
     /// Apply the configuration until Enter or Ctrl+C is pressed (or for --seconds), printing the status as it changes.
     /// The desktop app must not be running: the driver accepts one controller.
+    /// Without an input stream (started by a service or with input from NUL) only Ctrl+C or --seconds ends it: use --seconds there.
+    /// Exits with 1 when the driver was not usable at the end.
     Run {
         /// Stop after this many seconds instead of waiting for Enter.
         #[arg(long)]
@@ -237,7 +239,14 @@ fn run(config: &Path, seconds: Option<u64>, extra: Vec<PathBuf>, only: bool, com
     if !only {
         // Folder and Store-app rules are resolved by the desktop app; here only programs named directly count.
         let rules = session.document().effective_rules();
-        exes.extend(rules.iter().filter(|rule| rule.kind == goosesplit_core::RuleKind::Exe).map(|rule| PathBuf::from(&rule.target)));
+        for rule in rules.iter().filter(|rule| rule.kind == goosesplit_core::RuleKind::Exe) {
+            // Only a file edited by hand holds one; it would name a program in the caller's directory.
+            if Path::new(&rule.target).is_absolute() {
+                exes.push(PathBuf::from(&rule.target));
+            } else {
+                print(out, &json!({ "log": format!("The rule \"{}\" is left out: its path is not complete.", rule.name), "level": "Warning" }), true);
+            }
+        }
     }
     let plan = Plan { enabled: only || session.document().enabled, tunnel: tunnel_selector(&session), exes };
     let (changed, changes) = std::sync::mpsc::channel();
@@ -257,13 +266,19 @@ fn run(config: &Path, seconds: Option<u64>, extra: Vec<PathBuf>, only: bool, com
     if seconds.is_none() {
         std::thread::spawn(move || {
             let mut line = String::new();
-            let _ = std::io::stdin().read_line(&mut line);
-            let _ = stop.send(());
+            // The end of the input is not Enter: started without an input stream, the run goes on.
+            if std::io::stdin().read_line(&mut line).is_ok_and(|read| read > 0) {
+                let _ = stop.send(());
+            } else {
+                let _ = writeln!(std::io::stderr(), "note: there is no input to read Enter from; Ctrl+C ends the run");
+            }
         });
     }
-    let deadline = seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+    // A number of seconds beyond what the clock can hold means no end.
+    let deadline = seconds.and_then(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)));
     let mut last = Value::Null;
     let mut logged = 0u64;
+    let mut worked = false;
     loop {
         if stopped.try_recv().is_ok() || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
@@ -276,16 +291,39 @@ fn run(config: &Path, seconds: Option<u64>, extra: Vec<PathBuf>, only: bool, com
             print(out, &json!({ "log": line.text, "level": format!("{:?}", line.level) }), true);
         }
         logged = status.logged;
+        worked |= usable(&status.driver);
         let now = status_json(&status);
         if now != last {
             print(out, &json!({ "status": now }), compact);
             last = now;
         }
     }
-    let final_status = status_json(&agent.status());
+    let status = agent.status();
     // Dropping the agent resets the driver: nothing stays excluded behind the CLI's back.
     drop(agent);
-    Ok(json!({ "stopped": true, "last": final_status }))
+    match run_failure(&status.driver, worked) {
+        Some(why) => Err(CliError::Driver(why)),
+        None => Ok(json!({ "stopped": true, "last": status_json(&status) })),
+    }
+}
+
+/// Whether the driver does its work, or would as soon as there is something to exclude.
+fn usable(driver: &DriverState) -> bool {
+    matches!(driver, DriverState::Ready | DriverState::Engaged)
+}
+
+/// Why a run that ended with the driver in this state was not a success. `worked`: the driver was
+/// usable at some time during the run.
+fn run_failure(driver: &DriverState, worked: bool) -> Option<String> {
+    let why = match driver {
+        DriverState::Ready | DriverState::Engaged => return None,
+        DriverState::Unknown => "the driver was not ready before the run ended".to_owned(),
+        DriverState::NeedsElevation => "this needs an elevated prompt (run as administrator)".to_owned(),
+        DriverState::NotInstalled => "the driver is not installed (see `driver install`)".to_owned(),
+        DriverState::Conflict(owner) => format!("another product uses the driver: {owner}"),
+        DriverState::Failed(why) => why.clone(),
+    };
+    Some(if worked { format!("the driver stopped working during the run: {why}") } else { format!("nothing was excluded: {why}") })
 }
 
 /// Where the lines begin that a reader has not seen yet: `kept` lines are there of `logged` in

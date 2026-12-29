@@ -50,7 +50,9 @@ pub fn enable(exe: &Path, args: &str) -> Result<(), String> {
         return Err("this copy is not in Program Files, so any program could replace it and be started with administrator rights. Install GooseSplit with its installer to start it with Windows.".to_owned());
     }
     let user = current_user().ok_or("cannot determine the current user name")?;
-    let definition = TaskFile::create(&task_xml(&user, &exe.to_string_lossy(), args))?;
+    let folder = exe.parent().map(crate::update::updates_folder).ok_or("the program has no folder")?;
+    std::fs::create_dir_all(&folder).map_err(|e| format!("cannot make the folder {}: {e}", folder.display()))?;
+    let definition = TaskFile::create(&folder, &task_xml(&user, &exe.to_string_lossy(), args))?;
     let output = schtasks()
         .args(["/Create", "/TN", TASK_NAME, "/XML"])
         .arg(&definition.path)
@@ -109,20 +111,23 @@ fn current_user() -> Option<String> {
 
 /// The task definition file, deleted when dropped.
 ///
-/// The file lies in the user's temporary directory, where programs that are not elevated can write too. So after
-/// writing, it is reopened in a way that denies writing, renaming and deleting, and its content is checked; the handle
-/// stays open while `schtasks` reads the file, so nothing can swap in a different task for the elevated registration.
+/// `schtasks` opens the file again by its path, so the whole path must be out of reach of programs that are not elevated:
+/// in the user's temporary directory one of them could redirect a folder of the path (a junction) and have a task of its
+/// own registered with administrator rights. [`enable`] therefore puts the file in the installation's `updates` folder,
+/// where only administrators can write; what a crash leaves there goes at the next start or with the uninstallation. After
+/// writing, the file is also reopened in a way that denies writing, renaming and deleting while `schtasks` reads it, and
+/// its content is checked.
 struct TaskFile {
     path: PathBuf,
     lock: Option<File>,
 }
 
 impl TaskFile {
-    fn create(xml: &str) -> Result<Self, String> {
+    fn create(folder: &Path, xml: &str) -> Result<Self, String> {
         // UTF-16 LE with a byte order mark, as the XML declaration says.
         let bytes: Vec<u8> = std::iter::once(0xFEFFu16).chain(xml.encode_utf16()).flat_map(u16::to_le_bytes).collect();
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_nanos()).unwrap_or_default();
-        let path = std::env::temp_dir().join(format!("goosesplit-task-{}-{stamp}.xml", std::process::id()));
+        let path = folder.join(format!("goosesplit-task-{}-{stamp}.xml", std::process::id()));
         let describe = |e: std::io::Error| format!("cannot write the task definition to {}: {e}", path.display());
 
         let mut created = OpenOptions::new().write(true).create_new(true).open(&path).map_err(describe)?;
@@ -257,7 +262,7 @@ mod tests {
 
     #[test]
     fn task_file_is_utf16_with_bom_and_removed_afterwards() {
-        let file = TaskFile::create("<Task>ä</Task>").expect("temp file");
+        let file = TaskFile::create(&std::env::temp_dir(), "<Task>ä</Task>").expect("temp file");
         let path = file.path.clone();
         let bytes = std::fs::read(&path).expect("readable while held");
         assert_eq!(bytes.get(..4), Some(&[0xFF, 0xFE, b'<', 0][..]));
@@ -278,7 +283,7 @@ mod tests {
         let exe = r"C:\Program Files\Goose & Split\goosesplit <test>.exe";
         let args = r#"--minimized --profile "a&b <c>""#;
         for args in [args, ""] {
-            let file = TaskFile::create(&task_xml(&user, exe, args)).expect("temp file");
+            let file = TaskFile::create(&std::env::temp_dir(), &task_xml(&user, exe, args)).expect("temp file");
             // Single quotes only, so that the script survives the command line unchanged.
             let script = concat!(
                 "$s = New-Object -ComObject Schedule.Service; $s.Connect(); $t = $s.NewTask(0); ",

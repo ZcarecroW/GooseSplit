@@ -20,7 +20,7 @@ c599926a0327d7ae06b534f4cd039db30392e1897bb9d03e4fec3631744a4e6d  x64/mullvad-sp
 3dd5905e5fb98d61a942a33e8c9a5ba07c3a2de1e4f319e1fec3e54df6591608  x64/mullvad-split-tunnel.inf
 ```
 
-GooseSplit refuses to install a `.sys` file whose checksum differs from the one above: the value is compiled into the app (`crates/splitdrv/src/service.rs`, `DRIVER_SHA256`). Updating the driver therefore means replacing the files here, updating the checksum and the version there, and testing again.
+GooseSplit refuses to install or start a `.sys` file whose checksum differs from the one above: the value is compiled into the app (`crates/splitdrv/src/service.rs`, `DRIVER_SHA256`). Updating the driver therefore means replacing the files here, updating the checksum and the version there, and testing again. On a PC where the driver is already installed, the new file replaces the old one the next time the driver is started, which is after a restart of Windows if it is running.
 
 Only the `.sys` file is installed. It is copied to `%SystemRoot%\System32\drivers\goosesplit-mullvad-split-tunnel.sys` and registered as the demand-start kernel service `goosesplit-split-tunnel`. The `.cat` and `.inf` files are kept here for completeness.
 

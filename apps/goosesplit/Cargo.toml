@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 goosesplit-engine.workspace = true
+goosesplit-splitdrv.workspace = true
 goosesplit-ui-egui.workspace = true
 goosesplit-winsys.workspace = true
 egui.workspace = true

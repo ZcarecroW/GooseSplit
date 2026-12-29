@@ -18,7 +18,10 @@
   <Package Name="GooseSplit" Manufacturer="GooseSplit contributors" Version="$(var.Version)"
            UpgradeCode="6C0F4E0B-7B63-4E53-9B3C-2A8E5E6B1D47" Scope="perMachine" Compressed="yes" InstallerVersion="500">
     <SummaryInformation Description="Split tunneling for Windows: chosen apps go around the VPN. Unofficial; not affiliated with GOOSE B.V." />
-    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of GooseSplit is already installed." />
+    <!-- The old version is removed inside the new one's transaction, so that an upgrade that fails
+         puts it back. With WiX's default schedule it would be gone, and an update installed
+         while nobody watches would leave no GooseSplit at all. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of GooseSplit is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="AppIcon" SourceFile="$(var.Stage)\goosesplit.ico" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
@@ -40,6 +43,10 @@
     <Property Id="PREVIOUSDESKTOPSHORTCUT">
       <RegistrySearch Id="PreviousDesktopShortcut" Root="HKLM" Key="Software\GooseSplit" Name="DesktopShortcut" Type="raw" />
     </Property>
+    <!-- Secure: chosen on the page, needed by the elevated part of the installation. Without it
+         Windows Installer drops the value when a standard user installs with an administrator's
+         password. It has no default here: the condition below needs it unset. -->
+    <Property Id="DESKTOPSHORTCUT" Secure="yes" />
     <!-- Ticked on a first install and when the installed version has one; a value given on the
          command line wins. Unticked is an empty property: a checkbox shows any value as ticked. -->
     <SetProperty Id="DESKTOPSHORTCUT" Value="1" After="AppSearch" Sequence="first"
@@ -146,7 +153,8 @@
          only removed when GooseSplit is uninstalled. -->
     <CustomAction Id="RemoveUpdates" Directory="INSTALLFOLDER" ExeCommand="&quot;[System64Folder]cmd.exe&quot; /d /c rmdir /s /q &quot;[INSTALLFOLDER]updates&quot;" Execute="deferred" Impersonate="no" Return="ignore" />
     <InstallExecuteSequence>
-      <Custom Action="CloseApp" After="InstallInitialize" Condition="Installed" />
+      <!-- RemoveExistingProducts comes before anything that writes to the installation script. -->
+      <Custom Action="CloseApp" After="RemoveExistingProducts" Condition="Installed" />
       <Custom Action="RemoveDriver" After="CloseApp" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="RemoveAutostart" After="RemoveDriver" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="RemoveUpdates" After="RemoveAutostart" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />

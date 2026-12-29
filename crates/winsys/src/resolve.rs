@@ -13,6 +13,11 @@ use crate::apps::{self, FoundExes};
 
 /// Said of a rule whose folder holds more than is searched.
 const INCOMPLETE: &str = "Only part of it is covered: too many files or subfolders. Add its subfolders as rules of their own.";
+/// Said of a rule whose folder has parts that Windows does not let the app read.
+const UNREADABLE: &str = "Only part of it is covered: some of its subfolders could not be read.";
+/// Said of a path that is not a full one. Windows would look for it in the folder the app happens
+/// to run in, which is often `System32`, and exclude programs nobody asked for.
+const NOT_COMPLETE: &str = "The path is not complete.";
 
 /// What a rule stands for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +37,8 @@ pub fn resolve(rules: &[Rule]) -> Vec<Resolved> {
 
 fn resolve_one(rule: &Rule) -> Resolved {
     let (exes, problem) = match rule.kind {
+        // A rule from an imported or hand-edited configuration can hold anything.
+        RuleKind::Exe | RuleKind::Folder if !Path::new(&rule.target).is_absolute() => (Vec::new(), Some(NOT_COMPLETE.to_owned())),
         RuleKind::Exe => {
             let path = PathBuf::from(&rule.target);
             // A missing program stays on the list: the driver matches by path, so the rule works
@@ -43,16 +50,46 @@ fn resolve_one(rule: &Rule) -> Resolved {
             let folder = Path::new(&rule.target);
             if !folder.is_dir() {
                 (Vec::new(), Some("The folder was not found.".to_owned()))
+            } else if std::fs::read_dir(folder).is_err() {
+                (Vec::new(), Some("The folder could not be read.".to_owned()))
             } else {
-                let FoundExes { exes, complete } = apps::exes_in(folder);
-                let problem = if !complete { Some(INCOMPLETE) } else { exes.is_empty().then_some("The folder contains no programs.") };
+                let FoundExes { exes, complete, unreadable } = apps::exes_in(folder);
+                let problem = match (complete, unreadable) {
+                    (false, _) => Some(INCOMPLETE),
+                    (true, true) => Some(UNREADABLE),
+                    (true, false) => exes.is_empty().then_some("The folder contains no programs."),
+                };
                 (exes, problem.map(str::to_owned))
             }
         }
         RuleKind::StoreApp => match apps::store_app(&rule.target) {
-            Some(app) => (app.exes, (!app.complete).then(|| "Only part of the app's programs is covered: it has too many.".to_owned())),
+            Some(app) => (
+                app.exes,
+                (!app.complete).then(|| "Only part of the app's programs is covered: it has too many, or some could not be read.".to_owned()),
+            ),
             None => (Vec::new(), Some("The app is not installed.".to_owned())),
         },
     };
     Resolved { rule: rule.id, exes, problem }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_that_depends_on_the_working_folder_stands_for_nothing() {
+        // `.` and `C:` are folders that exist: the ones this test runs in.
+        for (kind, target) in [
+            (RuleKind::Folder, "."),
+            (RuleKind::Folder, "C:"),
+            (RuleKind::Folder, r"\Windows"),
+            (RuleKind::Exe, "game.exe"),
+            (RuleKind::Exe, "C:game.exe"),
+        ] {
+            let rule = Rule { id: RuleId(1), kind, target: target.to_owned(), name: String::new(), enabled: true };
+            let resolved = resolve_one(&rule);
+            assert_eq!((resolved.exes.len(), resolved.problem.as_deref()), (0, Some(NOT_COMPLETE)), "{target}");
+        }
+    }
 }

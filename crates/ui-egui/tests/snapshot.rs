@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use egui_kittest::Harness;
@@ -104,7 +105,7 @@ fn filled(appearance: Appearance, tab: DockTab) -> App {
         ];
         for (rule, exes, problem) in resolved {
             let rule = goosesplit_core::RuleId(rule);
-            live.resolved.insert(rule, Resolved { rule, exes, problem });
+            live.resolved.insert(rule, Arc::new(Resolved { rule, exes, problem }));
         }
         let remote = |ip: [u8; 4], port| Some(SocketAddr::from((ip, port)));
         let local = |ip: [u8; 4]| SocketAddr::from((ip, 51234));
@@ -148,11 +149,8 @@ fn filled(appearance: Appearance, tab: DockTab) -> App {
             AppReport { exe: PathBuf::from(format!(r"{STEAM}\steam.exe")), rules: Vec::new() },
             AppReport { exe: PathBuf::from(format!(r"{STEAM}\steamapps\common\Portal 2\portal2.exe")), rules: Vec::new() },
         ];
-        live.firewall = Loadable::Ready(FirewallView {
-            report: Report { profiles, apps },
-            direct_profile: Some(Profile::Public),
-            direct_adapter: Some("Ethernet".to_owned()),
-        });
+        let view = FirewallView::new(Report { profiles, apps }, Some(Profile::Public), Some("Ethernet".to_owned()));
+        live.firewall = Loadable::Ready(Arc::new(view));
         let running = |name: &str, exe: &str, window: bool, instances| RunningApp {
             pid: 1,
             exe: PathBuf::from(exe),
@@ -161,14 +159,14 @@ fn filled(appearance: Appearance, tab: DockTab) -> App {
             has_window: window,
             instances,
         };
-        live.running_apps = Loadable::Ready(vec![
+        live.running_apps = Loadable::Ready(Arc::new([
             running("Discord", r"C:\Users\me\AppData\Local\Discord\app-1.0.9219\Discord.exe", true, 6),
             running("Firefox", FIREFOX, true, 11),
             running("Spotify", r"C:\Users\me\AppData\Roaming\Spotify\Spotify.exe", true, 5),
             running("Windows Explorer", r"C:\Windows\explorer.exe", true, 1),
             running("Dropbox", r"C:\Program Files (x86)\Dropbox\Client\Dropbox.exe", false, 3),
             running("Steam Client Service", r"C:\Program Files (x86)\Common Files\Steam\steamservice.exe", false, 1),
-        ]);
+        ]));
         live.test =
             Loadable::Ready(TestResult { normal: Ok(Ipv4Addr::new(203, 0, 113, 7).into()), excluded: Ok(Ipv4Addr::new(198, 51, 100, 24).into()) });
         live.autostart = Some(false);
