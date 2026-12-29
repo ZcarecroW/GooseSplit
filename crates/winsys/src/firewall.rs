@@ -213,7 +213,7 @@ fn rule_of(variant: &VARIANT) -> Option<INetFwRule> {
 
 /// Adds `rule` to its program's list if it is an enabled outbound rule for a wanted program.
 fn file_rule(rule: &INetFwRule, wanted: &mut HashMap<String, Vec<RuleHit>>) {
-    let text = |value: windows::core::Result<BSTR>| value.map(|text| text.to_string());
+    let text = |value: windows::core::Result<BSTR>| value.map(|text| text.display().to_string());
     let is_any = |value: &str| value.is_empty() || value == "*";
     // SAFETY: `rule` is a live COM object; all calls are property reads.
     unsafe {

@@ -19,9 +19,9 @@ egui.workspace = true
 eframe.workspace = true
 log.workspace = true
 # Native file pickers. They block the event loop while open; the app's work goes on in its own threads.
-rfd = "0.17"
+rfd = { version = "0.18", default-features = false }
 # The icon in the notification area and its menu.
-tray-icon = "0.27"
+tray-icon = "0.29"
 # The window's native handle, to show the window again from the notification area.
 raw-window-handle = "0.6"
 

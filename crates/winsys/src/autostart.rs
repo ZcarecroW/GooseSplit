@@ -104,7 +104,7 @@ fn current_user() -> Option<String> {
     // SAFETY: the buffer is valid for `len` UTF-16 units and `len` is a valid in/out pointer.
     let found = unsafe { GetUserNameExW(NameSamCompatible, Some(PWSTR(buffer.as_mut_ptr())), &mut len) };
     let name = String::from_utf16_lossy(buffer.get(..len as usize)?);
-    (found && !name.is_empty()).then_some(name)
+    (found != 0 && !name.is_empty()).then_some(name)
 }
 
 /// The task definition file, deleted when dropped.
