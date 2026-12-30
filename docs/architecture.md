@@ -155,6 +155,7 @@ The driver, administrator rights and a VPN connection cannot be part of `cargo t
 - with a second VPN (Tailscale) up, disconnecting GooseVPN and then quitting leaves "ignore default routes" cleared on the physical adapter (`Get-NetIPInterface | select InterfaceAlias, AddressFamily, IgnoreDefaultRoutes`);
 - the MSI installed from a standard account with an administrator's password creates the ticked desktop shortcut;
 - child processes of an excluded program are excluded;
+- the comparison needs an ordinary program too: whatever is started from an excluded terminal (or an excluded Claude app) goes around the VPN itself. `Invoke-CimMethod Win32_Process -MethodName Create` starts one that is not a child of the terminal;
 - quitting (window, notification area, `--quit`) leaves the driver reset and the route flag restored; so does the first orderly exit after a hard kill;
 - `--minimized` starts hidden; a second start shows the window, and says so when the app runs in another user's session;
 - "Start with Windows" creates and removes the scheduled task; a copy outside Program Files does not offer it (`autostart::is_protected`: the task runs with administrator rights);
