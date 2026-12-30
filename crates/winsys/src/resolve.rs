@@ -27,27 +27,30 @@ pub struct Resolved {
     pub exes: Vec<PathBuf>,
     /// Why the rule excludes nothing or might not work, in a sentence for the user.
     pub problem: Option<String>,
+    /// Whether what the rule names was not there or could not be read: a drive or a network that is
+    /// not connected yet, an app that is not installed. Worth another look soon.
+    pub missing: bool,
 }
 
 /// Finds the programs behind a rule. Touches the file system and, for Store apps, the package
 /// manager; a folder with very many files takes seconds: call it from a worker thread.
 pub fn resolve(rule: &Rule) -> Resolved {
-    let (exes, problem) = match rule.kind {
+    let (exes, problem, missing) = match rule.kind {
         // A rule from an imported or hand-edited configuration can hold anything.
-        RuleKind::Exe | RuleKind::Folder if !Path::new(&rule.target).is_absolute() => (Vec::new(), Some(NOT_COMPLETE.to_owned())),
+        RuleKind::Exe | RuleKind::Folder if !Path::new(&rule.target).is_absolute() => (Vec::new(), Some(NOT_COMPLETE.to_owned()), false),
         RuleKind::Exe => {
             let path = PathBuf::from(&rule.target);
             // A missing program stays on the list: the driver matches by path, so the rule works
             // again as soon as the program is back.
-            let problem = (!path.is_file()).then(|| "The program was not found at this path.".to_owned());
-            (vec![path], problem)
+            let missing = !path.is_file();
+            (vec![path], missing.then(|| "The program was not found at this path.".to_owned()), missing)
         }
         RuleKind::Folder => {
             let folder = Path::new(&rule.target);
             if !folder.is_dir() {
-                (Vec::new(), Some("The folder was not found.".to_owned()))
+                (Vec::new(), Some("The folder was not found.".to_owned()), true)
             } else if std::fs::read_dir(folder).is_err() {
-                (Vec::new(), Some("The folder could not be read.".to_owned()))
+                (Vec::new(), Some("The folder could not be read.".to_owned()), true)
             } else {
                 let FoundExes { exes, complete, unreadable } = apps::exes_in(folder);
                 let problem = match (complete, unreadable) {
@@ -55,18 +58,19 @@ pub fn resolve(rule: &Rule) -> Resolved {
                     (true, true) => Some(UNREADABLE),
                     (true, false) => exes.is_empty().then_some("The folder contains no programs."),
                 };
-                (exes, problem.map(str::to_owned))
+                (exes, problem.map(str::to_owned), false)
             }
         }
         RuleKind::StoreApp => match apps::store_app(&rule.target) {
             Some(app) => (
                 app.exes,
                 (!app.complete).then(|| "Only part of the app's programs is covered: it has too many, or some could not be read.".to_owned()),
+                false,
             ),
-            None => (Vec::new(), Some("The app is not installed.".to_owned())),
+            None => (Vec::new(), Some("The app is not installed.".to_owned()), true),
         },
     };
-    Resolved { rule: rule.id, exes, problem }
+    Resolved { rule: rule.id, exes, problem, missing }
 }
 
 #[cfg(test)]

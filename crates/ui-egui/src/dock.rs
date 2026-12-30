@@ -218,7 +218,11 @@ fn connections(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
         }
     };
     // Only connections to somewhere: listening sockets and unconnected UDP say nothing about the route.
-    let shown: Vec<_> = c.live.connections.iter().filter(|connection| connection.remote.is_some_and(|remote| !remote.ip().is_loopback())).collect();
+    let mut shown: Vec<_> =
+        c.live.connections.iter().filter(|connection| connection.remote.is_some_and(|remote| !remote.ip().is_loopback())).collect();
+    // Those that still use the VPN first: they are what the note below is about, and a download
+    // manager's hundreds would push them out of the list.
+    shown.sort_by_key(|connection| via(connection.local.ip()).0 != Some(Tone::Warn));
     ui.label(muted(trn("{n} open connection of excluded apps", "{n} open connections of excluded apps", shown.len()), t));
     if status.excluded.is_empty() {
         ui.label(faint(tr("No excluded app is running."), t));

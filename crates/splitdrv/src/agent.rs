@@ -72,6 +72,9 @@ pub enum LogLevel {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogLine {
+    /// Its place among all lines ever logged, counted from zero. A reader that has seen
+    /// [`Status::logged`] lines has not seen those numbered from there on.
+    pub number: u64,
     pub time: SystemTime,
     pub level: LogLevel,
     pub text: String,
@@ -102,10 +105,9 @@ pub struct Status {
     /// Programs of the plan whose path could not be turned into a device path, with the reason.
     pub skipped: Vec<(PathBuf, String)>,
     pub excluded: Vec<ExcludedProcess>,
-    /// Oldest first. Only the newest lines are kept; see `logged`.
+    /// Oldest first, but not all of them: a full log drops details before other lines.
     pub log: VecDeque<LogLine>,
-    /// How many lines were ever logged, dropped ones included: a reader that remembers this
-    /// number knows how many of the lines in `log` are new to it.
+    /// How many lines were ever logged, dropped ones included.
     pub logged: u64,
     /// How many requests to install or remove the driver have been carried out or have failed.
     pub actions_done: u64,
@@ -160,7 +162,7 @@ impl Shared {
             LogLevel::Error => log::error!("{text}"),
         }
         self.update(|status| {
-            keep_line(&mut status.log, LogLine { time: SystemTime::now(), level, text });
+            keep_line(&mut status.log, LogLine { number: status.logged, time: SystemTime::now(), level, text });
             status.logged += 1;
         });
     }
@@ -840,7 +842,7 @@ mod tests {
 
     #[test]
     fn a_full_log_drops_details_before_anything_else() {
-        let line = |level, n: usize| LogLine { time: SystemTime::UNIX_EPOCH, level, text: n.to_string() };
+        let line = |level, n: usize| LogLine { number: n as u64, time: SystemTime::UNIX_EPOCH, level, text: n.to_string() };
         let mut log = VecDeque::from([line(LogLevel::Info, 0)]);
         (1..=2 * LOG_LINES).for_each(|n| keep_line(&mut log, line(LogLevel::Detail, n)));
         assert_eq!((log.len(), log[0].text.as_str(), log[1].text.as_str()), (LOG_LINES, "0", "502"));

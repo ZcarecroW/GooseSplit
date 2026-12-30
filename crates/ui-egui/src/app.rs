@@ -294,7 +294,7 @@ impl App {
             // Minimized for want of an icon, and since then opened by the user: it stays open.
             let opened = self.hiding_since.is_some() && !self.is_minimized(ctx);
             let late = self.hiding_since.is_some_and(|since| since.elapsed() >= HIDE_FOR);
-            let done = opened || late || self.services.hide.as_ref().is_none_or(|hide| hide());
+            let done = opened || self.services.hide.as_ref().is_none_or(|hide| hide()) || late;
             self.hiding_since.get_or_insert_with(Instant::now);
             self.start_hidden = !done;
             if !done {

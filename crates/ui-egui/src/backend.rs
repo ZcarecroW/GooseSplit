@@ -730,9 +730,10 @@ struct Found {
     due: Instant,
 }
 
-/// How long the result of a search that `took` so long is good for.
-fn pause_after(took: Duration) -> Duration {
-    took.saturating_mul(PAUSE_PER_SEARCH).clamp(RESOLVE_AGAIN, RESOLVE_AT_LATEST)
+/// How long the result of a search that `took` so long is good for. Waiting for a network or a disk
+/// that did not answer is no search: it may be there in a moment.
+fn pause_after(took: Duration, missing: bool) -> Duration {
+    if missing { RESOLVE_AGAIN } else { took.saturating_mul(PAUSE_PER_SEARCH).clamp(RESOLVE_AGAIN, RESOLVE_AT_LATEST) }
 }
 
 /// Remembers what the rules stand for, each until it is due: a change of one rule does not search
@@ -748,7 +749,8 @@ impl Finder {
         let mut known = std::mem::take(&mut self.found);
         let find = |rule: &Rule| {
             let subject = subject(rule);
-            let found = match known.remove(&subject) {
+            // An imported configuration can name the same folder twice.
+            let found = match known.remove(&subject).or_else(|| self.found.remove(&subject)) {
                 Some(found) if found.due > Instant::now() + DUE_TOGETHER => {
                     // Another profile knows the same app under another id.
                     let same = found.resolved.rule == rule.id;
@@ -758,7 +760,8 @@ impl Finder {
                 _ => {
                     let started = Instant::now();
                     let resolved = Arc::new(search(rule));
-                    Found { resolved, due: Instant::now() + pause_after(started.elapsed()) }
+                    let due = Instant::now() + pause_after(started.elapsed(), resolved.missing);
+                    Found { resolved, due }
                 }
             };
             let resolved = found.resolved.clone();
@@ -903,7 +906,7 @@ mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         let search = |rule: &Rule| {
             asked.borrow_mut().push(rule.id.0);
-            Resolved { rule: rule.id, exes: vec![PathBuf::from(&rule.target).join("a.exe")], problem: None }
+            Resolved { rule: rule.id, exes: vec![PathBuf::from(&rule.target).join("a.exe")], problem: None, missing: false }
         };
         let mut finder = Finder::default();
         let games = rule(1, RuleKind::Folder, r"D:\games", true);
@@ -917,16 +920,24 @@ mod tests {
         finder.find(&[rule(7, RuleKind::Folder, r"D:\games", true)], search);
         assert_eq!(asked.take(), [7], "it was due");
 
-        assert_eq!(pause_after(Duration::from_millis(5)), RESOLVE_AGAIN);
-        assert_eq!(pause_after(Duration::from_millis(1700)), Duration::from_secs(340));
-        assert_eq!(pause_after(Duration::from_secs(60)), RESOLVE_AT_LATEST);
+        let twice = [rule(7, RuleKind::Folder, r"D:\games", true), rule(8, RuleKind::Folder, r"D:\games", true)];
+        finder.find(&twice, search);
+        assert!(asked.take().is_empty(), "the same folder under two rules is searched once");
+
+        assert_eq!(pause_after(Duration::from_millis(5), false), RESOLVE_AGAIN);
+        assert_eq!(pause_after(Duration::from_millis(1700), false), Duration::from_secs(340));
+        assert_eq!(pause_after(Duration::from_secs(60), false), RESOLVE_AT_LATEST);
+        // Found by review: a network drive that was not there yet at sign-in would have waited ten minutes.
+        assert_eq!(pause_after(Duration::from_secs(20), true), RESOLVE_AGAIN);
     }
 
     #[test]
     fn a_process_belongs_to_its_rule_however_windows_spells_the_path() {
         // The driver reports paths in lower case, umlauts too: such an app was excluded, but shown as not running.
         let mut live = Live::default();
-        let resolved = |id, exes: &[&str]| Arc::new(Resolved { rule: RuleId(id), exes: exes.iter().map(PathBuf::from).collect(), problem: None });
+        let resolved = |id, exes: &[&str]| {
+            Arc::new(Resolved { rule: RuleId(id), exes: exes.iter().map(PathBuf::from).collect(), problem: None, missing: false })
+        };
         live.set_resolved([resolved(1, &[r"C:\Spiele\ÄRGER\Übung.exe", r"C:\Spiele\b.exe"]), resolved(2, &[r"C:\spiele\b.exe"]), resolved(3, &[])]);
         let process = |pid, image: &str| ExcludedProcess { pid, image: PathBuf::from(image), inherited: false };
         let excluded = vec![process(10, r"C:\spiele\ärger\übung.exe"), process(11, r"C:\spiele\b.exe"), process(12, r"C:\other.exe")];
@@ -968,7 +979,9 @@ mod tests {
         let rules = [rule(1, RuleKind::Folder, r"D:\games", true), rule(2, RuleKind::Exe, r"C:\apps\browser.exe", true)];
         let first = announce(&rules);
         assert_eq!(count(), 0, "nothing is known before the first search");
-        let found = |rule: &Rule, exes: &[&str]| Arc::new(Resolved { rule: rule.id, exes: exes.iter().map(PathBuf::from).collect(), problem: None });
+        let found = |rule: &Rule, exes: &[&str]| {
+            Arc::new(Resolved { rule: rule.id, exes: exes.iter().map(PathBuf::from).collect(), problem: None, missing: false })
+        };
         let resolved = [found(&rules[0], &games), found(&rules[1], &[r"C:\apps\browser.exe"])];
         let mut exes = programs(&rules, &resolved);
         exes.push(PathBuf::from(r"C:\app\probe.exe"));
