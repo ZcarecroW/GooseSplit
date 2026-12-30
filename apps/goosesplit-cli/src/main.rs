@@ -287,7 +287,7 @@ fn run(config: &Path, seconds: Option<u64>, extra: Vec<PathBuf>, only: bool, com
             continue;
         }
         let status = agent.status();
-        for line in status.log.iter().skip(unseen_from(status.log.len(), status.logged, logged)) {
+        for line in status.log.iter().filter(|line| line.number >= logged) {
             print(out, &json!({ "log": line.text, "level": format!("{:?}", line.level) }), true);
         }
         logged = status.logged;
@@ -326,12 +326,6 @@ fn run_failure(driver: &DriverState, worked: bool) -> Option<String> {
     Some(if worked { format!("the driver stopped working during the run: {why}") } else { format!("nothing was excluded: {why}") })
 }
 
-/// Where the lines begin that a reader has not seen yet: `kept` lines are there of `logged` in
-/// all, and the reader last saw a total of `seen`.
-fn unseen_from(kept: usize, logged: u64, seen: u64) -> usize {
-    kept.saturating_sub(usize::try_from(logged.saturating_sub(seen)).unwrap_or(usize::MAX))
-}
-
 fn load(path: &Path) -> Result<Session, CliError> {
     match std::fs::read(path) {
         Ok(bytes) => Session::load(&bytes).map_err(|source| CliError::Format { path: path.to_owned(), source }),
@@ -345,18 +339,4 @@ fn save(session: &Session, path: &Path) -> Result<(), CliError> {
     let io = |source| CliError::Io { path: path.to_owned(), source };
     let bytes = session.save().map_err(|source| CliError::Format { path: path.to_owned(), source })?;
     goosesplit_winsys::files::write_atomic(path, &bytes).map_err(io)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::unseen_from;
-
-    #[test]
-    fn new_log_lines_are_found_also_when_old_ones_were_dropped() {
-        assert_eq!(unseen_from(3, 3, 0), 0);
-        assert_eq!(unseen_from(3, 3, 3), 3);
-        // A full log of 500 lines: two new ones since the last look, then more than it holds.
-        assert_eq!(unseen_from(500, 702, 700), 498);
-        assert_eq!(unseen_from(500, 2000, 700), 0);
-    }
 }

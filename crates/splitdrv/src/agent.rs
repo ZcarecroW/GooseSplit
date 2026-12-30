@@ -62,6 +62,9 @@ pub enum DriverState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogLevel {
+    /// One of very many: a program that was started by an excluded one. A full log drops these first,
+    /// and they stay out of the log file.
+    Detail,
     Info,
     Warning,
     Error,
@@ -69,6 +72,9 @@ pub enum LogLevel {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogLine {
+    /// Its place among all lines ever logged, counted from zero. A reader that has seen
+    /// [`Status::logged`] lines has not seen those numbered from there on.
+    pub number: u64,
     pub time: SystemTime,
     pub level: LogLevel,
     pub text: String,
@@ -99,10 +105,9 @@ pub struct Status {
     /// Programs of the plan whose path could not be turned into a device path, with the reason.
     pub skipped: Vec<(PathBuf, String)>,
     pub excluded: Vec<ExcludedProcess>,
-    /// Oldest first. Only the newest lines are kept; see `logged`.
+    /// Oldest first, but not all of them: a full log drops details before other lines.
     pub log: VecDeque<LogLine>,
-    /// How many lines were ever logged, dropped ones included: a reader that remembers this
-    /// number knows how many of the lines in `log` are new to it.
+    /// How many lines were ever logged, dropped ones included.
     pub logged: u64,
     /// How many requests to install or remove the driver have been carried out or have failed.
     pub actions_done: u64,
@@ -151,15 +156,13 @@ impl Shared {
     fn log(&self, level: LogLevel, text: impl Into<String>) {
         let text = text.into();
         match level {
+            LogLevel::Detail => log::debug!("{text}"),
             LogLevel::Info => log::info!("{text}"),
             LogLevel::Warning => log::warn!("{text}"),
             LogLevel::Error => log::error!("{text}"),
         }
         self.update(|status| {
-            if status.log.len() >= LOG_LINES {
-                status.log.pop_front();
-            }
-            status.log.push_back(LogLine { time: SystemTime::now(), level, text });
+            keep_line(&mut status.log, LogLine { number: status.logged, time: SystemTime::now(), level, text });
             status.logged += 1;
         });
     }
@@ -320,6 +323,17 @@ fn fold_passes(inbox: &Receiver<Request>) -> (bool, Option<Request>) {
             Err(_) => return (asked, None),
         }
     }
+}
+
+/// Adds a line to a log of at most [`LOG_LINES`]. When it is full the oldest detail goes, and only
+/// without one the oldest line: a build in an excluded terminal starts hundreds of programs a
+/// minute, which pushed out when the VPN connected and what went wrong.
+fn keep_line(log: &mut VecDeque<LogLine>, line: LogLine) {
+    if log.len() >= LOG_LINES {
+        let oldest = log.iter().position(|line| line.level == LogLevel::Detail).unwrap_or(0);
+        log.remove(oldest);
+    }
+    log.push_back(line);
 }
 
 /// Stores `value` and says whether it is a new one.
@@ -749,8 +763,10 @@ impl Worker {
             Event::Started { .. } if self.attached.is_none() => {}
             Event::Started { pid, reason, image } => {
                 let image = self.dos_path(&image);
-                self.shared.log(LogLevel::Info, format!("Going around the VPN: {} (pid {pid})", image.display()));
-                self.excluded.insert(pid, ExcludedProcess { pid, image, inherited: reason.by_inheritance() });
+                let inherited = reason.by_inheritance();
+                let level = if inherited { LogLevel::Detail } else { LogLevel::Info };
+                self.shared.log(level, format!("Going around the VPN: {} (pid {pid})", image.display()));
+                self.excluded.insert(pid, ExcludedProcess { pid, image, inherited });
             }
             Event::Stopped { pid, .. } => {
                 self.excluded.remove(&pid);
@@ -822,6 +838,17 @@ mod tests {
             assert_eq!(settle_routes(opened.clone(), &[], &adapters), (vec![], vec![]));
             assert_eq!(settle_routes(opened.clone(), &[(16, false)], &adapters), (vec![], vec![]));
         }
+    }
+
+    #[test]
+    fn a_full_log_drops_details_before_anything_else() {
+        let line = |level, n: usize| LogLine { number: n as u64, time: SystemTime::UNIX_EPOCH, level, text: n.to_string() };
+        let mut log = VecDeque::from([line(LogLevel::Info, 0)]);
+        (1..=2 * LOG_LINES).for_each(|n| keep_line(&mut log, line(LogLevel::Detail, n)));
+        assert_eq!((log.len(), log[0].text.as_str(), log[1].text.as_str()), (LOG_LINES, "0", "502"));
+        // Without details left, the oldest goes.
+        (1..=LOG_LINES).for_each(|n| keep_line(&mut log, line(LogLevel::Info, n)));
+        assert_eq!((log.len(), log[0].text.as_str()), (LOG_LINES, "1"));
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use goosesplit_core::{Rule, RuleId, RuleKind, TunnelChoice, target_key};
-use goosesplit_splitdrv::{Agent, Plan, Status, TunnelSelector};
+use goosesplit_splitdrv::{Agent, ExcludedProcess, Plan, Status, TunnelSelector};
 use goosesplit_winsys::apps::{Rgba, RunningApp, StoreApp};
 use goosesplit_winsys::connections::Connection;
 use goosesplit_winsys::firewall::{AppReport, Profile, Report};
@@ -28,8 +28,16 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Download progress is reported in steps of this many bytes.
 const PROGRESS_STEP: u64 = 256 * 1024;
 
-/// Folder and Store-app rules are looked at again this often: a game update adds programs.
+/// A rule's programs are looked for again this often: a game update adds some, an app update
+/// moves a Store app's.
 const RESOLVE_AGAIN: Duration = Duration::from_secs(60);
+/// But after a search that took long the pause is this many times as long, so that searching never
+/// takes more than half a percent of the time: 150 000 files take a second or two.
+const PAUSE_PER_SEARCH: u32 = 200;
+/// And never longer than this.
+const RESOLVE_AT_LATEST: Duration = Duration::from_secs(10 * 60);
+/// Rules that are due within this time are looked at together.
+const DUE_TOGETHER: Duration = Duration::from_secs(5);
 /// The connection test's helper, beside the app's executable.
 const PROBE_EXE: &str = "goosesplit-probe.exe";
 /// How long one IP echo service gets to answer the connection test.
@@ -180,6 +188,10 @@ pub struct Live {
     pub resolved: HashMap<RuleId, Arc<Resolved>>,
     /// Counts every change of `resolved`. Zero: the rules were not looked at yet.
     pub resolved_revision: u64,
+    /// The rules that stand for a program, by the program's [`exe_key`].
+    rules_of: HashMap<String, Vec<RuleId>>,
+    /// Which of the excluded processes (by their place in `status.excluded`) run a rule's programs.
+    running: HashMap<RuleId, Vec<usize>>,
     pub running_apps: Loadable<Arc<[RunningApp]>>,
     pub store_apps: Loadable<Arc<[StoreApp]>>,
     pub connections: Vec<Connection>,
@@ -200,6 +212,43 @@ pub struct Live {
     pub installed_folder: Option<PathBuf>,
     /// The update helper has taken over: the app must close now.
     pub restart_for_update: bool,
+}
+
+impl Live {
+    /// Takes in what the driver agent says.
+    pub fn set_status(&mut self, status: Status) {
+        self.status = status;
+        self.match_processes();
+    }
+
+    /// Takes in what the rules stand for now.
+    pub fn set_resolved(&mut self, resolved: impl IntoIterator<Item = Arc<Resolved>>) {
+        self.resolved = resolved.into_iter().map(|resolved| (resolved.rule, resolved)).collect();
+        self.resolved_revision += 1;
+        self.rules_of.clear();
+        for resolved in self.resolved.values() {
+            for exe in &resolved.exes {
+                self.rules_of.entry(exe_key(exe)).or_default().push(resolved.rule);
+            }
+        }
+        self.match_processes();
+    }
+
+    /// Finds each rule's processes. Once per change rather than per frame and rule: a folder rule
+    /// can stand for thousands of programs.
+    fn match_processes(&mut self) {
+        self.running.clear();
+        for (place, process) in self.status.excluded.iter().enumerate() {
+            for rule in self.rules_of.get(&exe_key(&process.image)).into_iter().flatten() {
+                self.running.entry(*rule).or_default().push(place);
+            }
+        }
+    }
+
+    /// The excluded processes that run one of the rule's programs.
+    pub fn running(&self, rule: RuleId) -> Vec<&ExcludedProcess> {
+        self.running.get(&rule).into_iter().flatten().filter_map(|place| self.status.excluded.get(*place)).collect()
+    }
 }
 
 /// What the configuration says the driver should do, before rules are turned into programs.
@@ -592,18 +641,12 @@ impl Backend {
         let Some(real) = &mut self.real else { return };
         let generation = real.agent.generation();
         if real.seen != Some(generation) {
-            live.status = real.agent.status();
+            live.set_status(real.agent.status());
             real.seen = Some(generation);
         }
         while let Ok(outcome) = real.outcomes.try_recv() {
             match outcome {
-                Outcome::Resolved(resolved) => {
-                    let resolved = resolved.into_iter().map(|resolved| (resolved.rule, resolved)).collect();
-                    if live.resolved_revision == 0 || live.resolved != resolved {
-                        live.resolved = resolved;
-                        live.resolved_revision += 1;
-                    }
-                }
+                Outcome::Resolved(resolved) => live.set_resolved(resolved),
                 Outcome::RunningApps(apps) => live.running_apps = Loadable::Ready(apps.into()),
                 Outcome::StoreApps(apps) => live.store_apps = Loadable::Ready(apps.into()),
                 Outcome::Firewall(Ok(view)) => live.firewall = Loadable::Ready(Arc::new(view)),
@@ -681,27 +724,83 @@ fn is_probe(exe: &Path) -> bool {
     exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case(PROBE_EXE))
 }
 
-/// Turns the rules into programs after every change and again every [`RESOLVE_AGAIN`].
+/// What a rule was found to stand for, and when to look again.
+struct Found {
+    resolved: Arc<Resolved>,
+    due: Instant,
+}
+
+/// How long the result of a search that `took` so long is good for. Waiting for a network or a disk
+/// that did not answer is no search: it may be there in a moment.
+fn pause_after(took: Duration, missing: bool) -> Duration {
+    if missing { RESOLVE_AGAIN } else { took.saturating_mul(PAUSE_PER_SEARCH).clamp(RESOLVE_AGAIN, RESOLVE_AT_LATEST) }
+}
+
+/// Remembers what the rules stand for, each until it is due: a change of one rule does not search
+/// the folders of the others again, and a large folder does not hold up a small one.
+#[derive(Default)]
+struct Finder {
+    found: HashMap<Subject, Found>,
+}
+
+impl Finder {
+    /// What each of `rules` stands for, in their order. Asks `search` about those that are new or due.
+    fn find(&mut self, rules: &[Rule], search: impl Fn(&Rule) -> Resolved) -> Vec<Arc<Resolved>> {
+        let mut known = std::mem::take(&mut self.found);
+        let find = |rule: &Rule| {
+            let subject = subject(rule);
+            // An imported configuration can name the same folder twice.
+            let found = match known.remove(&subject).or_else(|| self.found.remove(&subject)) {
+                Some(found) if found.due > Instant::now() + DUE_TOGETHER => {
+                    // Another profile knows the same app under another id.
+                    let same = found.resolved.rule == rule.id;
+                    let resolved = if same { found.resolved } else { Arc::new(Resolved { rule: rule.id, ..(*found.resolved).clone() }) };
+                    Found { resolved, due: found.due }
+                }
+                _ => {
+                    let started = Instant::now();
+                    let resolved = Arc::new(search(rule));
+                    let due = Instant::now() + pause_after(started.elapsed(), resolved.missing);
+                    Found { resolved, due }
+                }
+            };
+            let resolved = found.resolved.clone();
+            self.found.insert(subject, found);
+            resolved
+        };
+        rules.iter().map(find).collect()
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        self.found.values().map(|found| found.due).min()
+    }
+}
+
+/// Turns the rules into programs after every change, and again when they are due.
 fn resolver(changes: &Receiver<Wanted>, answers: &Sender<Outcome>, planner: &Planner, wake: &(impl Fn(Duration) + Send + Sync)) {
-    // What was resolved last, and when it is due again.
-    let mut again: Option<(Instant, Wanted)> = None;
+    let mut finder = Finder::default();
+    // What was asked last, to look at it again, and what the window knows.
+    let mut last: Option<Wanted> = None;
+    let mut told: Option<Vec<Arc<Resolved>>> = None;
     loop {
-        let wait = again.as_ref().map_or(RESOLVE_AGAIN, |(due, _)| due.saturating_duration_since(Instant::now()));
-        let wanted = match changes.recv_timeout(wait) {
+        let received = match finder.next_due().filter(|_| last.is_some()) {
+            Some(due) => changes.recv_timeout(due.saturating_duration_since(Instant::now())),
+            None => changes.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        let wanted = match received {
             Ok(wanted) => wanted,
-            // Time to look at the folders again.
-            Err(RecvTimeoutError::Timeout) => match again.take() {
-                Some((_, wanted)) => wanted,
+            Err(RecvTimeoutError::Timeout) => match last.take() {
+                Some(wanted) => wanted,
                 None => continue,
             },
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        again = None;
+        last = None;
         if !planner.is_latest(wanted.number) {
             // A newer change waits in the queue.
             continue;
         }
-        let resolved: Vec<Arc<Resolved>> = resolve::resolve(&wanted.rules).into_iter().map(Arc::new).collect();
+        let resolved = finder.find(&wanted.rules, resolve::resolve);
         let mut exes = programs(&wanted.rules, &resolved);
         // The test helper is always excluded, so "Test connection" checks the real thing.
         exes.extend(probe_exe());
@@ -709,11 +808,15 @@ fn resolver(changes: &Receiver<Wanted>, answers: &Sender<Outcome>, planner: &Pla
         if !planner.apply(wanted.number, plan, &wanted.rules, &resolved) {
             continue;
         }
-        again = Some((Instant::now() + RESOLVE_AGAIN, wanted));
-        if answers.send(Outcome::Resolved(resolved)).is_err() {
-            return;
+        last = Some(wanted);
+        // Mostly everything is as it was, and the window need not draw for that.
+        if told.as_ref() != Some(&resolved) {
+            told = Some(resolved.clone());
+            if answers.send(Outcome::Resolved(resolved)).is_err() {
+                return;
+            }
+            wake(Duration::ZERO);
         }
-        wake(Duration::ZERO);
     }
 }
 
@@ -788,9 +891,59 @@ mod tests {
         document.add_rule(active, RuleKind::Exe, r"C:\apps\running.exe", "").unwrap();
         document.set_rule_enabled(paused, false).unwrap();
         let rules = &document.active_profile().rules;
-        let resolved: Vec<_> = resolve::resolve(rules).into_iter().map(Arc::new).collect();
+        let resolved: Vec<_> = rules.iter().map(resolve::resolve).map(Arc::new).collect();
         assert_eq!(resolved.len(), 2);
         assert_eq!(programs(rules, &resolved), [PathBuf::from(r"C:\apps\running.exe")]);
+    }
+
+    fn rule(id: u64, kind: RuleKind, target: &str, enabled: bool) -> Rule {
+        Rule { id: RuleId(id), kind, target: target.to_owned(), name: String::new(), enabled }
+    }
+
+    #[test]
+    fn only_new_and_due_rules_are_searched_and_slow_ones_less_often() {
+        // Found by measuring: a rule for a folder with 150 000 files was searched for 1.7 s every minute.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let search = |rule: &Rule| {
+            asked.borrow_mut().push(rule.id.0);
+            Resolved { rule: rule.id, exes: vec![PathBuf::from(&rule.target).join("a.exe")], problem: None, missing: false }
+        };
+        let mut finder = Finder::default();
+        let games = rule(1, RuleKind::Folder, r"D:\games", true);
+        finder.find(std::slice::from_ref(&games), search);
+        finder.find(&[games, rule(2, RuleKind::Folder, r"D:\tools", true)], search);
+        assert_eq!(asked.take(), [1, 2], "a change searches only what is new");
+        // Another profile with the same folder: known, but under its own id.
+        let found = finder.find(&[rule(7, RuleKind::Folder, "d:/Games/", true)], search);
+        assert_eq!((asked.take(), found[0].rule, found[0].exes.len()), (vec![], RuleId(7), 1));
+        finder.found.values_mut().for_each(|found| found.due = Instant::now());
+        finder.find(&[rule(7, RuleKind::Folder, r"D:\games", true)], search);
+        assert_eq!(asked.take(), [7], "it was due");
+
+        let twice = [rule(7, RuleKind::Folder, r"D:\games", true), rule(8, RuleKind::Folder, r"D:\games", true)];
+        finder.find(&twice, search);
+        assert!(asked.take().is_empty(), "the same folder under two rules is searched once");
+
+        assert_eq!(pause_after(Duration::from_millis(5), false), RESOLVE_AGAIN);
+        assert_eq!(pause_after(Duration::from_millis(1700), false), Duration::from_secs(340));
+        assert_eq!(pause_after(Duration::from_secs(60), false), RESOLVE_AT_LATEST);
+        // Found by review: a network drive that was not there yet at sign-in would have waited ten minutes.
+        assert_eq!(pause_after(Duration::from_secs(20), true), RESOLVE_AGAIN);
+    }
+
+    #[test]
+    fn a_process_belongs_to_its_rule_however_windows_spells_the_path() {
+        // The driver reports paths in lower case, umlauts too: such an app was excluded, but shown as not running.
+        let mut live = Live::default();
+        let resolved = |id, exes: &[&str]| {
+            Arc::new(Resolved { rule: RuleId(id), exes: exes.iter().map(PathBuf::from).collect(), problem: None, missing: false })
+        };
+        live.set_resolved([resolved(1, &[r"C:\Spiele\ÄRGER\Übung.exe", r"C:\Spiele\b.exe"]), resolved(2, &[r"C:\spiele\b.exe"]), resolved(3, &[])]);
+        let process = |pid, image: &str| ExcludedProcess { pid, image: PathBuf::from(image), inherited: false };
+        let excluded = vec![process(10, r"C:\spiele\ärger\übung.exe"), process(11, r"C:\spiele\b.exe"), process(12, r"C:\other.exe")];
+        live.set_status(Status { excluded, ..Status::default() });
+        let pids = |id| live.running(RuleId(id)).iter().map(|process| process.pid).collect::<Vec<_>>();
+        assert_eq!((pids(1), pids(2), pids(3)), (vec![10, 11], vec![11], vec![]));
     }
 
     /// A planner whose plans land in the list beside it.
@@ -817,7 +970,6 @@ mod tests {
 
     #[test]
     fn what_a_change_takes_out_does_not_wait_for_a_search_and_what_stays_is_not_dropped() {
-        let rule = |id, kind, target: &str, enabled| Rule { id: RuleId(id), kind, target: target.to_owned(), name: String::new(), enabled };
         let (planner, plans) = planner();
         let games = [r"D:\games\a.exe", r"D:\games\b.exe"];
         let announce = |rules: &[Rule]| planner.announce(true, &TunnelSelector::Auto, rules);
@@ -827,7 +979,9 @@ mod tests {
         let rules = [rule(1, RuleKind::Folder, r"D:\games", true), rule(2, RuleKind::Exe, r"C:\apps\browser.exe", true)];
         let first = announce(&rules);
         assert_eq!(count(), 0, "nothing is known before the first search");
-        let found = |rule: &Rule, exes: &[&str]| Arc::new(Resolved { rule: rule.id, exes: exes.iter().map(PathBuf::from).collect(), problem: None });
+        let found = |rule: &Rule, exes: &[&str]| {
+            Arc::new(Resolved { rule: rule.id, exes: exes.iter().map(PathBuf::from).collect(), problem: None, missing: false })
+        };
         let resolved = [found(&rules[0], &games), found(&rules[1], &[r"C:\apps\browser.exe"])];
         let mut exes = programs(&rules, &resolved);
         exes.push(PathBuf::from(r"C:\app\probe.exe"));

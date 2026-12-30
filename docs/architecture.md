@@ -45,6 +45,8 @@ So `net::driver_addresses` always fills the IPv6 slots: the direct adapter gets 
 
 `splitdrv::agent` is one thread that owns the open device and does exactly this. It wakes on a new plan, on a network change notification from Windows, on a driver event, and every few seconds as a safety net. It publishes a `Status` (driver state, the two adapters, the excluded processes, a log) that the window and the CLI read.
 
+The log keeps 500 lines. Programs started by an excluded one are details (`LogLevel::Detail`): a full log drops them first (so a reader goes by `LogLine::number`), and they are not written to the log file, because a build in an excluded terminal starts hundreds a minute.
+
 Requests for a pass that arrive together (a VPN that connects is reported many times over) are answered by one pass, and a pass that finds nothing new does not wake the window. The programs' device paths are looked up when the plan changes, when the user asks, and once a minute, not on every pass: each lookup opens the program's file.
 
 ### The default-route flag
@@ -68,7 +70,7 @@ The configuration is one JSON file (`%APPDATA%\GooseSplit\config.gsplit`): profi
 
 Every change is a command in `engine::commands` with a stable dotted id (`rule.add`, `profile.activate`, `split.setEnabled`). The window's buttons and menus, the notification-area menu and `goosesplit-cli do <id>` all run the same commands, and undo belongs to the engine. Parameters are a JSON object or nothing: a name the command does not know is refused, so a misspelt one never runs the command with its defaults. The engine knows nothing about Windows: it only says which rules are effective.
 
-Turning rules into programs is `winsys::resolve`: a program rule is its path, a folder rule is every `.exe` under the folder, a Store-app rule is every `.exe` of the package where it is installed today. A thread of its own (`backend::resolver`) does this after every change and again every minute, because a game update adds programs; it shares nothing with the worker, so a list of Store apps or a screenful of icons never delays a change. A folder search has limits (depth, number of programs), and a rule that hit one, or met a folder it could not read, says so instead of pretending to be complete. A path that is not absolute stands for no programs.
+Turning rules into programs is `winsys::resolve`: a program rule is its path, a folder rule is every `.exe` under the folder, a Store-app rule is every `.exe` of the package where it is installed today. A thread of its own (`backend::resolver`) does this after every change and again every minute, because a game update adds programs; it shares nothing with the worker, so a list of Store apps or a screenful of icons never delays a change. Each rule has its own turn (`backend::Finder`): a change searches only what is new, and a search that took long is repeated less often, after 200 times as long as it took and ten minutes at the latest (what was not there at all is looked for again after a minute). A folder with 150 000 files takes 1.7 s; searched every minute, also with the window hidden, that was 3 % of a core. A folder search has limits (depth, number of programs), and a rule that hit one, or met a folder it could not read, says so instead of pretending to be complete. A path that is not absolute stands for no programs.
 
 Paused rules are resolved too, for the window, but their programs are left out of the driver's plan (`backend::programs`). `backend::Planner` keeps plans in the order of the user's changes. What a change takes out goes to the driver at once, without waiting for a folder search: switching off, and the last plan less the programs of a rule that was paused, removed or left behind in another profile. What a change adds waits for the search, and a search that ends after a newer change is dropped.
 
@@ -100,9 +102,12 @@ The window draws only when something changed, and never more than it must:
 - Frames start at most every 8.3 ms (`app::MIN_FRAME`). egui's hover fades ask for the next frame at once and rely on vsync to wait, which does not hold on Windows for a covered window or with some drivers; uncapped, an egui app was measured at ~1000 frames a second.
 - A change of the driver's status asks for a frame within 250 ms (`backend::STATUS_REPAINT_AFTER`), so changes in that time share one. Every program that starts or ends around the VPN is such a change: with a rule for a terminal or an IDE that is dozens a second during a build, and one frame each kept the window drawing all the time (2 % of a core, 5-12 frames a second, against 0.2 % and about one now). Answers to the user's own requests are drawn at once.
 - A window hidden in the notification area asks for no frames: no heartbeat, no connection list. eframe draws a hidden window like any other when a frame is asked for. Messages raised meanwhile wait in the controller (at most five) and appear when the window is opened. The upkeep thread asks for a single frame when the main switch has changed, because the notification-area menu's check mark is set in a frame.
+- Which processes belong to which rule is worked out once per change (`Live::match_processes`), not per frame and row. Paths are compared by `target_key`: the driver reports them in lower case, umlauts too.
 - `GOOSESPLIT_FRAME_STATS=1` logs every five seconds how many frames were drawn and how long their work took, and each frame that took more than 50 ms. The first frame logs how long the start took (about 0.2 s; a freshly installed exe is slower on its first start while Windows Defender scans it).
 
-Measured on the installed 0.1.4 with three rules, in the real window: idle 0 %, the pointer resting on a button 1.2 %, partly off-screen 0-0.3 % of one core; 85 MB working set.
+Measured on the installed 0.1.4 with three rules, in the real window: idle 0 %, the pointer resting on a button 1.2 %, partly off-screen 0-0.3 % of one core; 85 MB working set. On the installed 0.1.7 with a VPN: idle 0 %, and 300 programs started around the VPN within four seconds cost 0.1 s of CPU time in all.
+
+The work of one frame without the graphics driver (release build, 1180 × 720, the pointer moving): 0.3-0.5 ms with a handful of rules; with 60 rules, three folders of 2000 programs, 250 processes and a full log 0.8 ms, and 2.2 ms with the Log tab open.
 
 ### Typing
 

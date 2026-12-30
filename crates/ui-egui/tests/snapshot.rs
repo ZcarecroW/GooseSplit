@@ -53,7 +53,7 @@ fn engaged() -> Status {
     let tunnel = adapter("GOOSEVPN", "GOOSEVPN", AdapterKind::Vpn, 31, [10, 8, 0, 2]);
     let internet = adapter("Ethernet", "Intel(R) Ethernet Controller", AdapterKind::Ethernet, 16, [192, 168, 1, 20]);
     let process = |pid: u32, image: &str, inherited: bool| ExcludedProcess { pid, image: PathBuf::from(image), inherited };
-    let line = |level, text: &str| LogLine { time: SystemTime::now(), level, text: text.to_owned() };
+    let line = |level, text: &str| LogLine { number: 0, time: SystemTime::now(), level, text: text.to_owned() };
     Status {
         elevated: true,
         driver: DriverState::Engaged,
@@ -96,17 +96,18 @@ fn filled(appearance: Appearance, tab: DockTab) -> App {
     {
         let mut controller = App::lock(&app.controller);
         let live = &mut controller.live;
-        live.status = engaged();
+        live.set_status(engaged());
         let steam_exes = ["steam.exe", r"bin\cef\steamwebhelper.exe", r"steamapps\common\Portal 2\portal2.exe", r"steamapps\common\Dota 2\dota2.exe"];
         let resolved = [
             (firefox, vec![PathBuf::from(FIREFOX)], None),
             (steam, steam_exes.iter().map(|exe| PathBuf::from(format!(r"{STEAM}\{exe}"))).collect(), None),
             (netflix, Vec::new(), Some("The app is not installed.".to_owned())),
         ];
-        for (rule, exes, problem) in resolved {
-            let rule = goosesplit_core::RuleId(rule);
-            live.resolved.insert(rule, Arc::new(Resolved { rule, exes, problem }));
-        }
+        live.set_resolved(
+            resolved
+                .into_iter()
+                .map(|(rule, exes, problem)| Arc::new(Resolved { rule: goosesplit_core::RuleId(rule), exes, problem, missing: false })),
+        );
         let remote = |ip: [u8; 4], port| Some(SocketAddr::from((ip, port)));
         let local = |ip: [u8; 4]| SocketAddr::from((ip, 51234));
         live.connections = vec![
