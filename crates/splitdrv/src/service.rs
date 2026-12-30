@@ -37,10 +37,10 @@ pub const DRIVER_FILE: &str = "mullvad-split-tunnel.sys";
 /// The name of the installed copy in `System32\drivers`.
 const INSTALLED_FILE: &str = "goosesplit-mullvad-split-tunnel.sys";
 /// The driver version this build is written for.
-pub const DRIVER_VERSION: &str = "1.3.0.0";
-/// SHA-256 of `mullvad-split-tunnel.sys` 1.3.0.0 for x64, as published in
-/// `mullvad/mullvadvpn-app-binaries` at commit 5b6f46cde692acb77ee74b37b9fd3f1678c45a52.
-pub const DRIVER_SHA256: &str = "10cf25bbcfe51fd663a1fec88a98e9b858f3a579589bb2ec496b66e4fdd1b201";
+pub const DRIVER_VERSION: &str = "1.3.1.0";
+/// SHA-256 of `mullvad-split-tunnel.sys` 1.3.1.0 for x64, as published in
+/// `mullvad/mullvadvpn-app-binaries` at commit 123905c561566a4da4610a1e04f2380fe55c5afa.
+pub const DRIVER_SHA256: &str = "b5c6d9a1c5b467dd82cb4fdb78aaa5314cb8df945088b4457d95d14c03061654";
 /// Services of other products that load the same driver. Two copies cannot run side by side.
 const FOREIGN_SERVICES: &[&str] = &["mullvad-split-tunnel"];
 /// The most bytes QueryServiceConfigW asks for, as documented.

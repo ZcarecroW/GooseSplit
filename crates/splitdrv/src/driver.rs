@@ -10,7 +10,7 @@
 //! 4. *Engaged*: excluding. Clearing the configuration or the addresses returns it to *Ready*.
 //!
 //! The buffer layouts mirror `src/defs/*.h` of <https://github.com/mullvad/win-split-tunnel>
-//! (driver version 1.3.0.0, 64-bit). Buffers are written and read field by field at fixed
+//! (driver version 1.3.1.0, 64-bit). Buffers are written and read field by field at fixed
 //! offsets, so nothing here depends on how Rust lays out a struct.
 
 use std::ffi::OsString;
