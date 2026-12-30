@@ -43,7 +43,7 @@ Download from the [releases page](https://github.com/ZcarecroW/GooseSplit/releas
 
 The files are **not code-signed**, so Windows SmartScreen warns on first start ("More info", then "Run anyway"). `SHA256SUMS.txt` in the release lists the checksums.
 
-On first start the app offers to **install the driver**. It checks the driver file against a pinned SHA-256 first and installs nothing else. The driver can be removed again in Settings.
+On first start the app offers to **install the driver**. It checks the driver file against a pinned SHA-256 before installing it and before each start of the driver, and loads nothing else. The driver can be removed again in Settings.
 
 ## Use
 
@@ -63,6 +63,8 @@ An excluded app leaves through your normal network adapter. Windows Firewall the
 The **Firewall** tab reads your firewall rules and lists the excluded programs that would be blocked, each with a button that copies its full path. For each one, create a rule in Windows Firewall Control: Rules Panel → new rule → Program = the path, Direction = Outbound, Action = Allow, Location = the profile shown (or All).
 
 For **Test connection** itself, two of GooseSplit's own programs need to reach the internet on port 80 (`icanhazip.com`, `checkip.amazonaws.com` or `api.ipify.org`): `goosesplit.exe` through the VPN and `goosesplit-probe.exe` through the direct connection. For **updates**, `goosesplit.exe` needs HTTPS (port 443) to `api.github.com`, `github.com` and GitHub's file host `release-assets.githubusercontent.com`.
+
+Block rules that cover only part of a program's traffic (one port, UDP only, VPN connections only) are not reported.
 
 GooseSplit never creates, changes or deletes firewall rules. The driver's own filters live in the Windows Filtering Platform, are not Windows Firewall rules, and only *permit softly*: any firewall's block still wins.
 
@@ -92,7 +94,9 @@ goosesplit --quit                        # ask the running app to close in an or
 
 The desktop app picks up configuration changes made by the CLI within a few seconds, also while it sits in the notification area. `goosesplit-cli run` and the desktop app cannot run at the same time. `run` handles program rules only; folder and Store-app rules are resolved by the desktop app.
 
-`run` stops in an orderly way on Ctrl+C or when its console window is closed. `driver install` and `driver remove` wait for the result and report it.
+`do` refuses parameters that are not a JSON object and names the command does not know; `commands` lists them. Paths in rules must be complete (`C:\Games\game.exe`, not `game.exe`).
+
+`run` stops in an orderly way on Enter, on Ctrl+C or when its console window is closed. Started without an input stream (by a service or a script with no input) it cannot read Enter and runs until Ctrl+C or `--seconds`: use `--seconds` there. It exits with 1 when the driver was not usable at the end, for example because it is not installed or another program uses it. `driver install` and `driver remove` wait for the result and report it.
 
 ## What you should know
 

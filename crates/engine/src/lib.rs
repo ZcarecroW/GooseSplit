@@ -36,6 +36,10 @@ pub enum CommandError {
     Disabled { command: &'static str, why: &'static str },
     #[error("`{command}` needs the parameter `{name}` ({expected})")]
     BadParam { command: &'static str, name: &'static str, expected: &'static str },
+    #[error("`{command}` takes its parameters as a JSON object")]
+    NotAnObject { command: &'static str },
+    #[error("`{command}` has no parameter `{name}`; its parameters: {accepted}")]
+    UnknownParam { command: &'static str, name: String, accepted: &'static str },
     #[error(transparent)]
     Model(#[from] ModelError),
     #[error("the configuration could not be read: {0}")]
@@ -107,9 +111,11 @@ impl Session {
     }
 
     /// Runs a command. `params` is a JSON object, or `Null` for defaults: a command never opens a
-    /// dialog and never asks. The answer is a JSON value that says what happened, for scripts.
+    /// dialog and never asks. Anything else, and a parameter the command does not know, is refused:
+    /// a misspelt name must not run the command with its defaults. The answer is a JSON value that says what happened, for scripts.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         let spec = find(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
+        check_names(spec, params)?;
         // A command that only lacks a selection is not disabled for a caller that names its rule.
         let named = spec.on_selection && params.get("id").is_some();
         if !named && let Err(why) = (spec.enabled)(self) {
@@ -219,5 +225,18 @@ impl Session {
             "canUndo": self.can_undo(),
             "canRedo": self.can_redo(),
         })
+    }
+}
+
+/// Refuses parameters that are neither `Null` nor an object, and names `spec` does not know.
+fn check_names(spec: &CommandSpec, params: &Value) -> Result<(), CommandError> {
+    let given = match params {
+        Value::Null => return Ok(()),
+        Value::Object(given) => given,
+        _ => return Err(CommandError::NotAnObject { command: spec.id }),
+    };
+    match given.keys().find(|name| !spec.keys.contains(&name.as_str())) {
+        Some(name) => Err(CommandError::UnknownParam { command: spec.id, name: name.clone(), accepted: spec.params }),
+        None => Ok(()),
     }
 }

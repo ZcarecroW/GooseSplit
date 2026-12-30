@@ -34,6 +34,8 @@ const FOLDER_DEPTH: usize = 16;
 const FOLDER_PROGRAMS: usize = 2000;
 /// Upper bound on directory entries one executable search looks at, so that a huge tree cannot stall the caller.
 const MAX_ENTRIES_VISITED: usize = 200_000;
+/// Windows' own folder at the root of every drive. Nobody may list it, administrators included, and it holds no programs.
+const VOLUME_FOLDER: &str = "System Volume Information";
 /// Window class of the frame that hosts a packaged (UWP) app's window on behalf of the app's own process.
 const FRAME_CLASS: &str = "ApplicationFrameWindow";
 /// Window class of a packaged (UWP) app's own window.
@@ -230,7 +232,7 @@ pub struct StoreApp {
     pub install_dir: PathBuf,
     /// Every `.exe` under `install_dir` (recursive, at most 6 levels deep, at most 500), as full paths, sorted.
     pub exes: Vec<PathBuf>,
-    /// Whether `exes` holds all of them: the search has limits.
+    /// Whether `exes` holds all of them: the search has limits, and a folder may be unreadable.
     pub complete: bool,
 }
 
@@ -241,6 +243,8 @@ pub struct FoundExes {
     pub exes: Vec<PathBuf>,
     /// `false`: the search stopped at one of its limits, and there may be more.
     pub complete: bool,
+    /// Whether a folder could not be read (no access, a failing drive), so that programs in it are missing.
+    pub unreadable: bool,
 }
 
 /// The packaged (MSIX/Store) apps of the current user: no frameworks, no resource packages, at least one executable.
@@ -275,7 +279,7 @@ fn store_app_of(package: &Package) -> Option<StoreApp> {
     if family_name.is_empty() || install_dir.as_os_str().is_empty() {
         return None;
     }
-    let FoundExes { exes, complete } = find_exes(&install_dir, 6, 500);
+    let FoundExes { exes, complete, unreadable } = find_exes(&install_dir, 6, 500);
     if exes.is_empty() {
         return None;
     }
@@ -286,11 +290,11 @@ fn store_app_of(package: &Package) -> Option<StoreApp> {
         .filter(|name| !name.is_empty() && !name.to_ascii_lowercase().starts_with("ms-resource:"))
         .or_else(|| id.Name().ok().map(|name| name.to_string_lossy()))
         .unwrap_or_else(|| family_name.clone());
-    Some(StoreApp { family_name, display_name, install_dir, exes, complete })
+    Some(StoreApp { family_name, display_name, install_dir, exes, complete: complete && !unreadable })
 }
 
 /// Every `.exe` under `dir` (recursive; reparse points are not followed), within limits: the
-/// result says whether one was reached.
+/// result says whether one was reached, and whether a folder could not be read.
 pub fn exes_in(dir: &Path) -> FoundExes {
     find_exes(dir, FOLDER_DEPTH, FOLDER_PROGRAMS)
 }
@@ -300,11 +304,24 @@ pub fn exes_in(dir: &Path) -> FoundExes {
 fn find_exes(dir: &Path, max_depth: usize, max_files: usize) -> FoundExes {
     let mut found = Vec::new();
     let mut complete = true;
+    let mut unreadable = false;
     let mut visited = 0usize;
     let mut queue = VecDeque::from([(dir.to_path_buf(), 0usize)]);
     'search: while let Some((current, depth)) = queue.pop_front() {
-        let Ok(entries) = std::fs::read_dir(&current) else { continue };
-        for entry in entries.flatten() {
+        let entries = match std::fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(error) => {
+                // A folder that was deleted during the search holds nothing to miss.
+                unreadable |= error.kind() != std::io::ErrorKind::NotFound;
+                continue;
+            }
+        };
+        for entry in entries {
+            // The listing ends after an error (a drive that was unplugged, say).
+            let Ok(entry) = entry else {
+                unreadable = true;
+                break;
+            };
             visited += 1;
             if visited > MAX_ENTRIES_VISITED {
                 complete = false;
@@ -314,7 +331,8 @@ fn find_exes(dir: &Path, max_depth: usize, max_files: usize) -> FoundExes {
             let Ok(metadata) = entry.metadata() else { continue };
             let attributes = metadata.file_attributes();
             if attributes & ATTR_DIRECTORY != 0 {
-                if attributes & ATTR_REPARSE_POINT == 0 {
+                let of_windows = || current.parent().is_none() && entry.file_name().eq_ignore_ascii_case(VOLUME_FOLDER);
+                if attributes & ATTR_REPARSE_POINT == 0 && !of_windows() {
                     if depth < max_depth {
                         queue.push_back((entry.path(), depth + 1));
                     } else {
@@ -331,7 +349,7 @@ fn find_exes(dir: &Path, max_depth: usize, max_files: usize) -> FoundExes {
         }
     }
     found.sort();
-    FoundExes { exes: found, complete }
+    FoundExes { exes: found, complete, unreadable }
 }
 
 /// The version-info FileDescription of an executable (in its first listed language), trimmed; `None` if absent or empty.
@@ -530,4 +548,17 @@ fn bitmap_bgra(dc: &ScreenDc, bitmap: HBITMAP, width: u32, height: u32) -> Optio
     // colour table, so BITMAPINFO is large enough); the DC is live and the bitmap is not selected into any DC.
     let rows = unsafe { GetDIBits(dc.0, bitmap, 0, height, Some(bits.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS) };
     (rows == height as i32).then_some(bits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_reported_and_one_that_is_gone_is_not() {
+        // Listing a file fails like listing a folder without access: with something else than "not found".
+        let file = std::env::current_exe().expect("own path");
+        assert_eq!(exes_in(&file), FoundExes { exes: Vec::new(), complete: true, unreadable: true });
+        assert_eq!(exes_in(&file.with_file_name("no such folder")), FoundExes { exes: Vec::new(), complete: true, unreadable: false });
+    }
 }

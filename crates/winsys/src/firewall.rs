@@ -11,8 +11,8 @@ use windows::Win32::Foundation::{NO_ERROR, S_OK};
 use windows::Win32::NetworkManagement::IpHelper::{ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid};
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::NetworkManagement::WindowsFirewall::{
-    INetFwPolicy2, INetFwRule, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK, NET_FW_IP_PROTOCOL_ANY, NET_FW_PROFILE_TYPE2, NET_FW_PROFILE2_DOMAIN,
-    NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIR_OUT, NetFwPolicy2,
+    INetFwPolicy2, INetFwRule, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK, NET_FW_IP_PROTOCOL_ANY, NET_FW_IP_PROTOCOL_TCP, NET_FW_PROFILE_TYPE2,
+    NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIR_OUT, NetFwPolicy2,
 };
 use windows::Win32::Networking::NetworkListManager::{
     INetworkConnection, INetworkListManager, NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED, NLM_NETWORK_CATEGORY_PRIVATE, NLM_NETWORK_CATEGORY_PUBLIC,
@@ -21,7 +21,7 @@ use windows::Win32::Networking::NetworkListManager::{
 use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Ole::IEnumVARIANT;
-use windows::Win32::System::Variant::{VARIANT, VT_DISPATCH, VT_UNKNOWN, VariantClear};
+use windows::Win32::System::Variant::{VARIANT, VT_DISPATCH, VT_EMPTY, VT_UNKNOWN, VariantClear};
 use windows::core::{BSTR, GUID, HSTRING, Interface};
 
 use crate::util::{ComGuard, from_wide};
@@ -79,9 +79,18 @@ pub struct RuleHit {
     pub all_interface_types: bool,
     /// The rule's interface types as Windows reports them: `All`, or a list of `Lan`, `Wireless`, `RemoteAccess`.
     pub interface_types: String,
-    /// Whether the rule covers only part of the program's traffic: it limits remote addresses, remote ports or the protocol,
-    /// or applies to one service inside the program only.
+    /// Whether the rule covers only part of the program's traffic: it limits the addresses, the ports, the protocol or the
+    /// network interfaces, or applies to one service inside the program only. A block rule for all of TCP does not count as
+    /// such a part: hardly any program gets anywhere without TCP.
     pub restricted: bool,
+}
+
+impl RuleHit {
+    /// Whether the rule covers LAN or wireless adapters (interface types "All", or containing "Lan" or "Wireless").
+    fn reaches_adapter(&self) -> bool {
+        let types = self.interface_types.to_ascii_lowercase();
+        self.all_interface_types || types.contains("lan") || types.contains("wireless")
+    }
 }
 
 /// The rules found for one program.
@@ -94,16 +103,21 @@ pub struct AppReport {
 }
 
 impl AppReport {
-    /// Whether an enabled allow rule for this program applies to `profile` on a LAN or wireless interface (interface types
-    /// "All", or containing "Lan" or "Wireless") and no enabled block rule for the program applies to that profile.
+    /// Whether an enabled allow rule for this program applies to `profile` on a LAN or wireless adapter and no block rule
+    /// stops the program there (see [`AppReport::blocks_on`]).
     pub fn allowed_on(&self, profile: Profile) -> bool {
-        let applies = |rule: &&RuleHit| rule.profiles.contains(&profile);
-        let reaches_adapter = |rule: &RuleHit| {
-            let types = rule.interface_types.to_ascii_lowercase();
-            rule.all_interface_types || types.contains("lan") || types.contains("wireless")
-        };
-        let blocked = self.rules.iter().filter(applies).any(|rule| !rule.allow);
-        !blocked && self.rules.iter().filter(applies).any(|rule| rule.allow && reaches_adapter(rule))
+        !self.blocks_on(profile) && self.reaching(profile).any(|rule| rule.allow)
+    }
+
+    /// Whether an enabled block rule really stops the program on `profile`: it covers LAN or wireless adapters and is not
+    /// narrowed to a part of the traffic, as "no QUIC" (UDP to port 443) or "not over the VPN" are.
+    pub fn blocks_on(&self, profile: Profile) -> bool {
+        self.reaching(profile).any(|rule| !rule.allow && !rule.restricted)
+    }
+
+    /// The rules that apply to `profile` on a LAN or wireless adapter.
+    fn reaching(&self, profile: Profile) -> impl Iterator<Item = &RuleHit> {
+        self.rules.iter().filter(move |rule| rule.profiles.contains(&profile) && rule.reaches_adapter())
     }
 }
 
@@ -213,8 +227,8 @@ fn rule_of(variant: &VARIANT) -> Option<INetFwRule> {
 
 /// Adds `rule` to its program's list if it is an enabled outbound rule for a wanted program.
 fn file_rule(rule: &INetFwRule, wanted: &mut HashMap<String, Vec<RuleHit>>) {
-    let text = |value: windows::core::Result<BSTR>| value.map(|text| text.to_string());
-    let is_any = |value: &str| value.is_empty() || value == "*";
+    let text = |value: windows::core::Result<BSTR>| value.map(|text| text.display().to_string());
+    let limited = |value: windows::core::Result<BSTR>| text(value).ok().map(|value| !(value.is_empty() || value == "*"));
     // SAFETY: `rule` is a live COM object; all calls are property reads.
     unsafe {
         if rule.Direction().ok() != Some(NET_FW_RULE_DIR_OUT) || !rule.Enabled().is_ok_and(|enabled| enabled.as_bool()) {
@@ -228,22 +242,47 @@ fn file_rule(rule: &INetFwRule, wanted: &mut HashMap<String, Vec<RuleHit>>) {
 
         let Ok(action) = rule.Action() else { return };
         let mask = rule.Profiles().unwrap_or(0);
+        let allow = action == NET_FW_ACTION_ALLOW;
         let interface_types = text(rule.InterfaceTypes()).unwrap_or_default();
-        // A property that cannot be read counts as a restriction: better to report a rule as narrower than it is.
-        let restricted = !text(rule.RemoteAddresses()).is_ok_and(|v| is_any(&v))
-            || !text(rule.RemotePorts()).is_ok_and(|v| is_any(&v))
-            || rule.Protocol().ok() != Some(NET_FW_IP_PROTOCOL_ANY.0)
-            || !text(rule.ServiceName()).is_ok_and(|v| is_any(&v));
+        let limits = [
+            limited(rule.RemoteAddresses()),
+            limited(rule.RemotePorts()),
+            limited(rule.LocalAddresses()),
+            limited(rule.LocalPorts()),
+            limited(rule.ServiceName()),
+            names_interfaces(rule),
+        ];
+        let restricted = is_restricted(allow, rule.Protocol().ok(), &limits);
         hits.push(RuleHit {
             name: text(rule.Name()).unwrap_or_default(),
             group: text(rule.Grouping()).unwrap_or_default(),
-            allow: action == NET_FW_ACTION_ALLOW,
+            allow,
             profiles: Profile::ALL.into_iter().filter(|profile| mask & profile.flag().0 != 0).collect(),
             all_interface_types: interface_types.eq_ignore_ascii_case("All"),
             interface_types,
             restricted,
         });
     }
+}
+
+/// Whether the rule is limited to interfaces it lists by name; `None` if that cannot be read.
+fn names_interfaces(rule: &INetFwRule) -> Option<bool> {
+    // SAFETY: `rule` is a live COM object and the call is a property read. The VARIANT it returns is initialised, so its tag
+    // is valid; it is cleared exactly once.
+    unsafe {
+        let mut interfaces = rule.Interfaces().ok()?;
+        let named = interfaces.Anonymous.Anonymous.vt != VT_EMPTY;
+        let _ = VariantClear(&mut interfaces);
+        Some(named)
+    }
+}
+
+/// Whether a rule covers only part of its program's traffic (see [`RuleHit::restricted`]). `limits` says for each property
+/// that can narrow the rule whether it does. What cannot be read (`None`) is taken the careful way: it narrows an allow
+/// rule, and it does not narrow a block rule.
+fn is_restricted(allow: bool, protocol: Option<i32>, limits: &[Option<bool>]) -> bool {
+    let protocol_limited = protocol.map(|protocol| protocol != NET_FW_IP_PROTOCOL_ANY.0 && (allow || protocol != NET_FW_IP_PROTOCOL_TCP.0));
+    protocol_limited.unwrap_or(allow) || limits.iter().any(|limited| limited.unwrap_or(allow))
 }
 
 /// Expands `%Name%` environment references in `text` (unknown names are left as they are).
@@ -350,6 +389,31 @@ mod tests {
         let app = report(vec![rule(true, &Profile::ALL, "All"), rule(false, &[Profile::Public], "All")]);
         assert!(!app.allowed_on(Profile::Public));
         assert!(app.allowed_on(Profile::Private));
+    }
+
+    #[test]
+    fn block_rule_for_a_part_of_the_traffic_does_not_stop_the_program() {
+        const UDP: i32 = 17;
+        let blocked_by = |protocol: i32, port_limited: bool, interface_types: &str| {
+            let restricted = is_restricted(false, Some(protocol), &[Some(port_limited), Some(false)]);
+            let app = report(vec![rule(true, &Profile::ALL, "All"), RuleHit { restricted, ..rule(false, &Profile::ALL, interface_types) }]);
+            assert_eq!(app.allowed_on(Profile::Public), !app.blocks_on(Profile::Public));
+            app.blocks_on(Profile::Public)
+        };
+        assert!(blocked_by(NET_FW_IP_PROTOCOL_ANY.0, false, "All"));
+        assert!(blocked_by(NET_FW_IP_PROTOCOL_ANY.0, false, "Lan,Wireless"));
+        assert!(blocked_by(NET_FW_IP_PROTOCOL_TCP.0, false, "All"), "all of TCP stops most programs");
+        assert!(!blocked_by(NET_FW_IP_PROTOCOL_TCP.0, true, "All"), "one TCP port");
+        assert!(!blocked_by(UDP, true, "All"), "QUIC");
+        assert!(!blocked_by(NET_FW_IP_PROTOCOL_ANY.0, false, "RemoteAccess"), "VPN connections only");
+    }
+
+    #[test]
+    fn unreadable_rule_properties_are_taken_the_careful_way() {
+        let any = Some(NET_FW_IP_PROTOCOL_ANY.0);
+        assert!(is_restricted(true, any, &[None]) && is_restricted(true, None, &[]));
+        assert!(!is_restricted(false, any, &[None]) && !is_restricted(false, None, &[]));
+        assert!(is_restricted(true, Some(NET_FW_IP_PROTOCOL_TCP.0), &[]), "an allow rule for TCP leaves out the rest");
     }
 
     #[test]

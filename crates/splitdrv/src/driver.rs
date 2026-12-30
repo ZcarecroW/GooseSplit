@@ -343,14 +343,21 @@ fn process_tree() -> io::Result<Vec<ProcessInfo>> {
         // SAFETY: as for `Process32FirstW`.
         more = unsafe { Process32NextW(snapshot.0, &mut entry) }.is_ok();
     }
-    // Process ids are reused: a "parent" that was created after its child is a stranger.
+    drop_stale_parents(&mut processes);
+    Ok(processes)
+}
+
+/// Process ids are reused, and Windows keeps naming a parent that has ended. The driver looks a
+/// parent up by its id whenever it works out who is excluded, so a stale id would hand the mark
+/// of an excluded program that gets the id later to strangers. A parent that is not in the list,
+/// or was created after its child, is therefore none.
+fn drop_stale_parents(processes: &mut [ProcessInfo]) {
     let created: std::collections::HashMap<u32, u64> = processes.iter().map(|process| (process.pid, process.created)).collect();
-    for process in &mut processes {
-        if process.parent != 0 && created.get(&process.parent).is_some_and(|parent| *parent > process.created) {
+    for process in processes {
+        if process.parent != 0 && created.get(&process.parent).is_none_or(|parent| *parent > process.created) {
             process.parent = 0;
         }
     }
-    Ok(processes)
 }
 
 fn process_tree_buffer(processes: &[ProcessInfo]) -> Vec<u8> {
@@ -482,6 +489,15 @@ mod tests {
             let (offset, length) = (usize_at(&buffer, entry + 16).unwrap(), usize::from(u16_at(&buffer, entry + 24).unwrap()));
             assert_eq!(utf16_at(&buffer, strings + offset, length).unwrap(), String::from_utf16_lossy(&names[index]));
         }
+    }
+
+    #[test]
+    fn only_a_parent_that_is_running_and_older_is_reported() {
+        let process = |pid, parent, created| ProcessInfo { pid, parent, created, image: Vec::new() };
+        // 10 is the parent of 20; that of 30 has ended; that of 40 ended and its id went to a younger process.
+        let mut processes = [process(10, 0, 1), process(20, 10, 2), process(30, 6000, 3), process(40, 50, 4), process(50, 10, 5)];
+        drop_stale_parents(&mut processes);
+        assert_eq!(processes.map(|process| (process.pid, process.parent)), [(10, 0), (20, 10), (30, 0), (40, 0), (50, 10)]);
     }
 
     fn event(id: u32, payload: &[u8]) -> Vec<u8> {

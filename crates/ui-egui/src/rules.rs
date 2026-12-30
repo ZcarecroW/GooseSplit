@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use egui::{FontId, Rect, RichText, Sense, Ui, pos2, vec2};
 use goosesplit_core::{Rule, RuleKind};
 use goosesplit_engine::commands;
-use goosesplit_splitdrv::DriverState;
+use goosesplit_splitdrv::{DriverState, ExcludedProcess};
 use serde_json::{Value, json};
 
 use crate::app::App;
@@ -68,13 +68,9 @@ pub fn paint_app_icon(ui: &Ui, c: &Controller, exe: Option<&Path>, fallback: Ico
     icons::paint(ui, fallback, rect.center(), rect.width().min(t.size.icon_md), t.text.muted);
 }
 
-/// How many excluded processes run one of `exes`.
-pub fn running_count(c: &Controller, exes: &[PathBuf]) -> usize {
-    let excluded = &c.live.status.excluded;
-    if excluded.is_empty() {
-        return 0;
-    }
-    excluded.iter().filter(|process| exes.iter().any(|exe| exe.as_os_str().eq_ignore_ascii_case(process.image.as_os_str()))).count()
+/// The excluded processes that run one of `exes`.
+pub fn running_of<'a>(c: &'a Controller, exes: &'a [PathBuf]) -> impl Iterator<Item = &'a ExcludedProcess> {
+    c.live.status.excluded.iter().filter(|process| exes.iter().any(|exe| exe.as_os_str().eq_ignore_ascii_case(process.image.as_os_str())))
 }
 
 /// What a rule is doing right now, in a few words.
@@ -96,7 +92,7 @@ pub fn rule_status(c: &Controller, rule: &Rule) -> (Option<Tone>, String) {
         DriverState::Ready | DriverState::Unknown => return (None, tr("Starting…").to_owned()),
         _ => return (None, tr("Driver not ready").to_owned()),
     }
-    match resolved.map_or(0, |resolved| running_count(c, &resolved.exes)) {
+    match resolved.map_or(0, |resolved| running_of(c, &resolved.exes).count()) {
         0 => (None, tr("Not running").to_owned()),
         n => (Some(Tone::Good), trn("Active: {n} process", "Active: {n} processes", n)),
     }
@@ -148,7 +144,7 @@ fn row(c: &Controller, ui: &mut Ui, t: &Tokens, rule: &Rule, selected: bool, act
     ui.spacing_mut().item_spacing.x = t.space.item;
     let label = if rule.enabled { trf("Pause {name}", &[("name", &rule.name)]) } else { trf("Resume {name}", &[("name", &rule.name)]) };
     if widgets::switch(ui, rule.enabled, &label).clicked() {
-        actions.push((commands::RULE_SET_ENABLED, json!({ "id": rule.id.0 })));
+        actions.push((commands::RULE_SET_ENABLED, json!({ "id": rule.id.0, "enabled": !rule.enabled })));
     }
     let (icon_rect, _) = ui.allocate_exact_size(vec2(t.size.icon_lg, t.size.icon_lg), Sense::hover());
     paint_app_icon(ui, c, icon_source(c, rule).as_deref(), kind_icon(rule.kind), icon_rect, t);

@@ -21,9 +21,9 @@ A crate depends only on strictly lower layers, and nothing below `ui-egui` uses 
 
 ## Conventions
 
-1. **Every change to the configuration is an engine command.** Add a `CommandSpec` with its `run` function in `crates/engine/src/commands.rs`, and one line in `crates/ui-egui/src/menus.rs` if it belongs in a menu. Panels call `controller.run(id, params)`; they never touch the document. A command run with no parameters uses defaults and never opens a dialog: it acts on the selected rule or the active profile.
+1. **Every change to the configuration is an engine command.** Add a `CommandSpec` with its `run` function and its parameter names (`.takes(&[…])`; any other name is refused) in `crates/engine/src/commands.rs`, and one line in `crates/ui-egui/src/menus.rs` if it belongs in a menu. Panels call `controller.run(id, params)`; they never touch the document. A command run with no parameters uses defaults and never opens a dialog: it acts on the selected rule or the active profile.
 2. **Command ids are stable API.** Rename labels freely, never ids. UI-only commands (pickers, dialogs, appearance, quitting) start with `ui.` and live in `crates/ui-egui/src/menus.rs`.
-3. **The frame never blocks, and frames are rationed.** Anything that asks Windows a slow question goes through `Backend` (a job to the worker thread, an answer in `Live` on a later frame). The driver is spoken to only by the agent thread in `splitdrv`. Nothing is queried, summed or cloned per frame that could be kept; background changes ask for a frame within a delay rather than at once (`docs/architecture.md`, "Frames"). Measure CPU in the real window before calling a change to drawing done.
+3. **The frame never blocks, and frames are rationed.** Anything that asks Windows a slow question goes through `Backend` (a job to the worker or the resolver thread, an answer in `Live` on a later frame). The driver is spoken to only by the agent thread in `splitdrv`. Nothing is queried, summed or cloned per frame that could be kept; background changes ask for a frame within a delay rather than at once (`docs/architecture.md`, "Frames"). Measure CPU in the real window before calling a change to drawing done.
 4. **The driver is left the way it was found**, on every way out (quit, `--quit`, sign-out, an installer's request to close). Reset it before letting go of it; never unload it without a successful reset (that can crash Windows); set "ignore default routes" back where the agent cleared it. See `crates/splitdrv/src/agent.rs`.
 5. **`unsafe` only in `splitdrv` and `winsys`,** each block with a `// SAFETY:` comment. Everything else forbids it. Non-test code does not panic. Files, command parameters and driver events are untrusted: check sizes and ranges before trusting them.
 6. **One gesture, one undo step.** A typing run is `begin_gesture` … `commit_gesture`; Escape is `cancel_gesture`.
@@ -44,6 +44,7 @@ cargo test -p <crate>                            # while working
 cargo clippy -p <crate> --all-targets -- -D warnings
 $env:GOOSESPLIT_SNAPSHOT_DIR = "shots"; cargo test -p goosesplit-ui-egui --test snapshot -- --ignored   # look at the window
 cargo test -p goosesplit-winsys -- --ignored --nocapture                                                # live-system smoke tests
+cargo test -p goosesplit-splitdrv -- --ignored                                                         # the installed driver is recognised (changes nothing)
 ```
 
 Report what ran and what did not; a check that did not run is not a pass. Fix what a lint reports instead of silencing it.

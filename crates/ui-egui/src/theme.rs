@@ -359,7 +359,7 @@ pub fn apply(ctx: &egui::Context, mode: Mode, density: Density) {
     v.extreme_bg_color = t.surface.sunken;
     v.text_edit_bg_color = Some(t.surface.sunken);
     v.faint_bg_color = t.surface.control;
-    v.code_bg_color = t.surface.sunken;
+    v.code.bg_color = t.surface.sunken;
     v.window_stroke = Stroke::new(1.0, t.line.border);
     v.window_corner_radius = CornerRadius::same(t.radius.window);
     v.menu_corner_radius = CornerRadius::same(t.radius.surface);
@@ -371,7 +371,7 @@ pub fn apply(ctx: &egui::Context, mode: Mode, density: Density) {
     v.selection.stroke = Stroke::new(1.0, t.text.normal);
     v.warn_fg_color = t.status.warn.fg;
     v.error_fg_color = t.status.bad.fg;
-    v.striped = false;
+    v.grid.striped = false;
     // Every glyph on a whole pixel: sharper stems on standard displays than egui's quarter-pixel
     // positions, which blur them across two pixels. The hinted Segoe UI keeps the spacing even.
     v.text_options.subpixel_binning = false;

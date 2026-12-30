@@ -45,39 +45,42 @@ So `net::driver_addresses` always fills the IPv6 slots: the direct adapter gets 
 
 `splitdrv::agent` is one thread that owns the open device and does exactly this. It wakes on a new plan, on a network change notification from Windows, on a driver event, and every few seconds as a safety net. It publishes a `Status` (driver state, the two adapters, the excluded processes, a log) that the window and the CLI read.
 
+Requests for a pass that arrive together (a VPN that connects is reported many times over) are answered by one pass, and a pass that finds nothing new does not wake the window. The programs' device paths are looked up when the plan changes, when the user asks, and once a minute, not on every pass: each lookup opens the program's file.
+
 ### The default-route flag
 
 GooseVPN's default protocol is IKEv2 through Windows' own VPN client. While such a connection is up with "use default gateway on remote network", Windows sets *ignore default routes* on every other adapter. A socket bound to the physical adapter then has no route to the internet, and redirecting sockets there achieves nothing.
 
-So while at least one program is excluded and a tunnel is up, the agent clears the flag on the direct adapter (`net::set_default_routes_ignored`) and remembers that it did. When nothing is excluded any more, or on shutdown, it sets the flag again, but only while a tunnel is still up: without one, Windows has cleared the flag itself and setting it would cut the adapter off. If a previous run was killed and left the flag cleared, the next run takes it over when a Windows VPN connection with a default route is up, and restores it on its way out.
+So while at least one program is excluded and a tunnel is up, the agent clears the flag on the direct adapter (`net::set_default_routes_ignored`) and remembers that it did. When nothing is excluded any more, or on shutdown, it sets the flag again, but only while the VPN connection the flag was set for is still up, whichever adapter is selected as the tunnel: after that Windows has cleared the flag itself, and setting it would cut the adapter off, even if another VPN (Tailscale, WireGuard) is still up. The IPv6 flag is touched only when the driver was given a real IPv6 address of the direct adapter; dual-stack sockets moved to `::ffff:<IPv4>` use the IPv4 routes. If a previous run was killed and left the flag cleared, the next run takes it over when a Windows VPN connection with a default route is up, and restores it on its way out.
 
 The side effect is documented in the README: with the flag cleared, any program that binds to the physical adapter on purpose can leave the VPN.
 
 ### Leaving things as they were
 
-- Shutdown resets the driver (filters removed, process list forgotten) before the device handle is closed. That holds for every way out: quitting, `--quit`, and Windows asking the app to end (sign-out, shutdown, or the Restart Manager on behalf of an installer). The last one arrives as `WM_ENDSESSION`, or `WM_CLOSE` on the hidden window; `winsys::window::Window::on_end_request` catches both, because a hidden window draws no frames and an app that ignores the Restart Manager gets its helper windows closed and loses its notification-area icon. Without the agent nobody would update the addresses, so the driver must not stay engaged.
+- Shutdown resets the driver (filters removed, process list forgotten) before the device handle is closed. That holds for every way out: quitting, `--quit`, and Windows asking the app to end (sign-out, shutdown, or the Restart Manager on behalf of an installer). The last one arrives as `WM_ENDSESSION`, or `WM_CLOSE` on the hidden window; `winsys::window::Window::on_end_request` catches both, because a hidden window draws no frames and an app that ignores the Restart Manager gets its helper windows closed and loses its notification-area icon. Without the agent nobody would update the addresses, so the driver must not stay engaged. The reset does not depend on the controller: when a file dialog keeps it locked, or a panic in a frame ended the window, the app resets the driver through the agent directly. The driver is reset before the configuration is saved, because Windows may end the process at any moment.
 - The driver is never unloaded without a successful reset: an initialized driver that is unloaded crashes Windows on purpose (`KeBugCheckEx` in its unload routine). So "Remove driver" opens a device that this run never attached to and resets it first (`driver::reset_before_unload`); if that fails, the driver stays.
+- The driver file is checked against the pinned checksum before each start of the service, and a missing or different copy in `System32\drivers` is replaced by the shipped one. A driver that is already running is not unloaded for that: after an app update that brings another driver, the agent logs a warning and the new driver is used after the next restart of Windows.
 - The driver's filters go into two Windows Filtering Platform sublayers the agent creates. They are soft permits and blocks for excluded apps only, so Windows Firewall and any other firewall keep the last word.
 
 ## The configuration and its commands
 
-The configuration is one JSON file (`%APPDATA%\GooseSplit\config.gsplit`): profiles of rules, one active profile, a main switch, settings. A rule is a program path, a folder, or a Store app's package family name.
+The configuration is one JSON file (`%APPDATA%\GooseSplit\config.gsplit`): profiles of rules, one active profile, a main switch, settings. A rule is a program path, a folder, or a Store app's package family name. Paths must be complete: a relative one would name something else in every process.
 
-Every change is a command in `engine::commands` with a stable dotted id (`rule.add`, `profile.activate`, `split.setEnabled`). The window's buttons and menus, the notification-area menu and `goosesplit-cli do <id>` all run the same commands, and undo belongs to the engine. The engine knows nothing about Windows: it only says which rules are effective.
+Every change is a command in `engine::commands` with a stable dotted id (`rule.add`, `profile.activate`, `split.setEnabled`). The window's buttons and menus, the notification-area menu and `goosesplit-cli do <id>` all run the same commands, and undo belongs to the engine. Parameters are a JSON object or nothing: a name the command does not know is refused, so a misspelt one never runs the command with its defaults. The engine knows nothing about Windows: it only says which rules are effective.
 
-Turning rules into programs is `winsys::resolve`: a program rule is its path, a folder rule is every `.exe` under the folder, a Store-app rule is every `.exe` of the package where it is installed today. The worker resolves again every minute, because a game update adds programs. A folder search has limits (depth, number of programs), and a rule that hit one says so instead of pretending to be complete.
+Turning rules into programs is `winsys::resolve`: a program rule is its path, a folder rule is every `.exe` under the folder, a Store-app rule is every `.exe` of the package where it is installed today. A thread of its own (`backend::resolver`) does this after every change and again every minute, because a game update adds programs; it shares nothing with the worker, so a list of Store apps or a screenful of icons never delays a change. A folder search has limits (depth, number of programs), and a rule that hit one, or met a folder it could not read, says so instead of pretending to be complete. A path that is not absolute stands for no programs.
 
-Paused rules are resolved too, for the window, but their programs are left out of the driver's plan (`backend::programs`). `backend::Planner` keeps plans in the order of the user's changes: switching off goes to the driver at once, without waiting for a folder search, and a search that ends after a newer change is dropped.
+Paused rules are resolved too, for the window, but their programs are left out of the driver's plan (`backend::programs`). `backend::Planner` keeps plans in the order of the user's changes. What a change takes out goes to the driver at once, without waiting for a folder search: switching off, and the last plan less the programs of a rule that was paused, removed or left behind in another profile. What a change adds waits for the search, and a search that ends after a newer change is dropped.
 
-A configuration file that exists but cannot be opened (held by a backup, forbidden) is never written over: the controller runs without rules, says so, and loads the file as soon as it can be read. A damaged file is moved aside to a free name first.
+The app and the CLI write the same file, so the app never writes blindly (`Controller::save`): only when something was changed here, and only if the file is still as the app last saw it. Before every command it looks at the file and builds on what is there; if a change cannot be built upon (a typing run that was open meanwhile), the file wins and the user is told. A save that failed is tried again every two seconds and once more on the way out. A configuration file that cannot be opened (held by a backup, forbidden) is never written over: the controller runs without rules, says so, and loads the file as soon as it can be read. A file found damaged at the start is moved aside to a free name; one that is damaged while the app runs stays where it is, because the user may have it open in an editor, and nothing is saved until it is repaired or removed.
 
 ## The window
 
 ```text
  App (egui frame)            Controller (no egui)                Backend
  ┌──────────────────┐  run   ┌──────────────────────┐  jobs    ┌───────────────────────┐
- │ rules, dock,     │ ─────► │ Session + config file │ ───────► │ worker thread: resolve,│
- │ dialogs, menus   │ ◄───── │ Live (what was seen)  │ ◄─────── │ apps, firewall, icons  │
+ │ rules, dock,     │ ─────► │ Session + config file │ ───────► │ resolver thread: rules │
+ │ dialogs, menus   │ ◄───── │ Live (what was seen)  │ ◄─────── │ worker: apps, icons ...│
  └──────────────────┘  read  └──────────────────────┘ answers  │ Agent ──► driver       │
         ▲                              ▲                        └───────────────────────┘
         │ frames                       │ direct calls
@@ -85,9 +88,10 @@ A configuration file that exists but cannot be opened (held by a backup, forbidd
 ```
 
 - `Controller` is the whole app except its pixels. It is shared behind a mutex because a hidden window cannot be relied on to draw frames (eframe draws one when a repaint is asked for): the notification-area menu and a small timer act on the controller directly, so "turn split tunneling off" and a configuration changed by the CLI work while the window is hidden.
-- `Backend` keeps the frame from blocking. Requests are jobs for one worker thread; answers land in `Live` on a later frame. A headless backend answers nothing: the UI tests and the offscreen renderer use it and fill `Live` by hand.
+- `Backend` keeps the frame from blocking. Rules go to the resolver thread, every other request is a job for one worker thread; answers land in `Live` on a later frame. A headless backend answers nothing: the UI tests and the offscreen renderer use it and fill `Live` by hand.
 - Panels read the controller and change things only through `controller.run(id, params)`.
 - Colours and sizes come from `theme::Tokens` (the ArtCraft suite's values); the controls are drawn in `widgets.rs`.
+- The app hides only when its notification-area icon is really there (`Tray::is_there`; adding it can fail while Explorer is busy at sign-in). Otherwise the window is minimized to the taskbar; a start in the notification area then tries again every second, because the icon appears by itself once Explorer's taskbar is there.
 
 ### Frames
 
@@ -95,6 +99,7 @@ The window draws only when something changed, and never more than it must:
 
 - Frames start at most every 8.3 ms (`app::MIN_FRAME`). egui's hover fades ask for the next frame at once and rely on vsync to wait, which does not hold on Windows for a covered window or with some drivers; uncapped, an egui app was measured at ~1000 frames a second.
 - A change of the driver's status asks for a frame within 250 ms (`backend::STATUS_REPAINT_AFTER`), so changes in that time share one. Every program that starts or ends around the VPN is such a change: with a rule for a terminal or an IDE that is dozens a second during a build, and one frame each kept the window drawing all the time (2 % of a core, 5-12 frames a second, against 0.2 % and about one now). Answers to the user's own requests are drawn at once.
+- A window hidden in the notification area asks for no frames: no heartbeat, no connection list. eframe draws a hidden window like any other when a frame is asked for. Messages raised meanwhile wait in the controller (at most five) and appear when the window is opened. The upkeep thread asks for a single frame when the main switch has changed, because the notification-area menu's check mark is set in a frame.
 - `GOOSESPLIT_FRAME_STATS=1` logs every five seconds how many frames were drawn and how long their work took, and each frame that took more than 50 ms. The first frame logs how long the start took (about 0.2 s; a freshly installed exe is slower on its first start while Windows Defender scans it).
 
 Measured on the installed 0.1.4 with three rules, in the real window: idle 0 %, the pointer resting on a button 1.2 %, partly off-screen 0-0.3 % of one core; 85 MB working set.
@@ -105,7 +110,7 @@ The rule name field keeps its own text only while it has focus, and otherwise sh
 
 ## The firewall report
 
-The controller asks for the report on its own whenever the programs in effect or the direct adapter change (`Controller::upkeep_firewall`), because the warning about blocked programs must not depend on the Firewall tab having been opened. While programs are blocked it asks again every 30 seconds, so that the warning goes away once the user has made the rule. All this only while the window is visible.
+The controller asks for the report on its own whenever the programs in effect or the direct adapter change (`Controller::upkeep_firewall`), because the warning about blocked programs must not depend on the Firewall tab having been opened. While programs are blocked it asks again every 30 seconds, so that the warning goes away once the user has made the rule. All this only while the window is visible. A block rule counts only if it really stops the program (`AppReport::blocks_on`): it must cover LAN or wireless adapters and all traffic, or all of TCP. A rule against QUIC or for VPN connections only is not reported.
 
 ## The connection test
 
@@ -126,7 +131,11 @@ The hand-over:
  new app: says how it went, deletes the downloaded files
 ```
 
-`Controller::upkeep_updates` decides when: a check a minute after the start and every 12 hours; with "install automatically" a download at once and the installation while the window is hidden; otherwise only what the user clicks. A hidden window draws no frames, so the upkeep thread closes it the way Windows does at sign-out (`Window::close`, then `on_end_request`). After a failed installation the automatic mode waits for the user until the next start, so a broken installer is not run again and again. Only a copy installed with the MSI (in `Program Files\GooseSplit`) updates itself.
+The MSI removes the old version inside its own transaction (`MajorUpgrade Schedule="afterInstallInitialize"`), so a failed upgrade puts the old version back, and that one is started with the installer's code and says so. If there is no app to start, the helper shows a message itself.
+
+The definition of the logon task is written to the same `updates` folder, not to the user's temporary folder: `schtasks` opens it again by its path, and a program without administrator rights could redirect a path it controls.
+
+`Controller::upkeep_updates` decides when: a check a minute after the start and every 12 hours; with "install automatically" a download at once and the installation while the window is hidden; otherwise only what the user clicks. Nothing asks for frames while the window is hidden, so the upkeep thread closes it the way Windows does at sign-out (`Window::close`, then `on_end_request`). After a failed installation the automatic mode waits for the user until the next start, so a broken installer is not run again and again. Only a copy installed with the MSI (in `Program Files\GooseSplit`) updates itself.
 
 ## Text and icons
 
@@ -140,9 +149,14 @@ The driver, administrator rights and a VPN connection cannot be part of `cargo t
 
 - an excluded program gets the direct address, a normal one the VPN's, over HTTP and HTTPS, with IPv4 sockets (curl) and dual-stack sockets (a Java program: `java T.java` from a JDK connecting with `new Socket()`);
 - an update from the previous release: the app downloads, closes, Windows Installer runs and the new version starts with a notice;
+- an upgrade that fails (a test MSI with a failing deferred action): the previous version is back, starts and shows the notice;
+- signing out, or an upgrade, while a file dialog is open leaves the driver reset;
+- with the service stopped, a deleted or changed `System32\drivers\goosesplit-mullvad-split-tunnel.sys` is repaired at the next start of the app;
+- with a second VPN (Tailscale) up, disconnecting GooseVPN and then quitting leaves "ignore default routes" cleared on the physical adapter (`Get-NetIPInterface | select InterfaceAlias, AddressFamily, IgnoreDefaultRoutes`);
+- the MSI installed from a standard account with an administrator's password creates the ticked desktop shortcut;
 - child processes of an excluded program are excluded;
 - quitting (window, notification area, `--quit`) leaves the driver reset and the route flag restored; so does the first orderly exit after a hard kill;
-- `--minimized` starts hidden; a second start shows the window;
+- `--minimized` starts hidden; a second start shows the window, and says so when the app runs in another user's session;
 - "Start with Windows" creates and removes the scheduled task; a copy outside Program Files does not offer it (`autostart::is_protected`: the task runs with administrator rights);
 - "Remove driver" right after a start without a VPN, and after a hard kill;
 - a paused rule's program uses the VPN again after it reconnects;

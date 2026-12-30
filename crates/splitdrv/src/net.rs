@@ -289,14 +289,14 @@ fn interface_row(if_index: u32, v6: bool) -> io::Result<MIB_IPINTERFACE_ROW> {
 /// bound to the physical adapter's address then finds no route to the internet at all, so
 /// redirecting sockets there is not enough: the flag has to go while apps are excluded.
 pub fn default_routes_ignored(if_index: u32, v6: bool) -> io::Result<bool> {
-    interface_row(if_index, v6).map(|row| row.DisableDefaultRoutes)
+    interface_row(if_index, v6).map(|row| row.DisableDefaultRoutes != 0)
 }
 
 /// Sets or clears that flag. Needs administrator rights. The change lasts until the next
 /// restart or until Windows changes the flag itself (when the VPN connects or disconnects).
 pub fn set_default_routes_ignored(if_index: u32, v6: bool, ignored: bool) -> io::Result<()> {
     let mut row = interface_row(if_index, v6)?;
-    row.DisableDefaultRoutes = ignored;
+    row.DisableDefaultRoutes = ignored.into();
     if !v6 {
         // Documented quirk: an IPv4 row is refused unless this member, which the read filled in, is zero.
         row.SitePrefixLength = 0;
@@ -324,12 +324,12 @@ impl<T: Clone + Send + Sync + 'static> Watch<T> {
         let mut handle = HANDLE::default();
         // SAFETY: the callback matches the expected signature; `context` stays allocated until
         // `drop` has cancelled the notification; `handle` is a valid out pointer.
-        if unsafe { NotifyIpInterfaceChange(AF_UNSPEC, Some(interface_changed::<T>), Some(context.cast()), false, &mut handle) }.is_ok() {
+        if unsafe { NotifyIpInterfaceChange(AF_UNSPEC, Some(interface_changed::<T>), Some(context.cast()), 0, &mut handle) }.is_ok() {
             handles.push(handle);
         }
         let mut handle = HANDLE::default();
         // SAFETY: as above.
-        if unsafe { NotifyUnicastIpAddressChange(AF_UNSPEC, Some(address_changed::<T>), Some(context.cast()), false, &mut handle) }.is_ok() {
+        if unsafe { NotifyUnicastIpAddressChange(AF_UNSPEC, Some(address_changed::<T>), Some(context.cast()), 0, &mut handle) }.is_ok() {
             handles.push(handle);
         }
         Self { handles, context }

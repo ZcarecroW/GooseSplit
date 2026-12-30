@@ -86,11 +86,13 @@ impl Rule {
     /// Whether this rule names the same thing as (`kind`, `target`). Windows paths and package
     /// family names compare without case.
     pub fn same_target(&self, kind: RuleKind, target: &str) -> bool {
-        self.kind == kind && normalized(&self.target) == normalized(target)
+        self.kind == kind && target_key(&self.target) == target_key(target)
     }
 }
 
-fn normalized(target: &str) -> String {
+/// What two targets of the same kind are compared by. To look many targets up in one list, keep
+/// the keys of the list instead of calling [`Rule::same_target`] for every pair.
+pub fn target_key(target: &str) -> String {
     target.trim().trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase()
 }
 
@@ -179,6 +181,8 @@ pub enum ModelError {
     EmptyTarget,
     #[error("the path or package name is too long")]
     TargetTooLong,
+    #[error("the path must be complete, like C:\\Games\\game.exe")]
+    IncompletePath,
 }
 
 impl Document {
@@ -267,7 +271,8 @@ impl Document {
     }
 
     /// Adds an enabled rule to a profile and returns its id. An empty `name` takes the last part
-    /// of the target. The same target twice in one profile is refused.
+    /// of the target. The same target twice in one profile is refused, and so is a path that depends
+    /// on the current directory (`game.exe`, `C:`): it would name something else in every process.
     pub fn add_rule(&mut self, profile: ProfileId, kind: RuleKind, target: &str, name: &str) -> Result<RuleId, ModelError> {
         let target = target.trim();
         if target.is_empty() {
@@ -275,6 +280,9 @@ impl Document {
         }
         if target.chars().count() > MAX_TARGET_CHARS {
             return Err(ModelError::TargetTooLong);
+        }
+        if matches!(kind, RuleKind::Exe | RuleKind::Folder) && !std::path::Path::new(target).is_absolute() {
+            return Err(ModelError::IncompletePath);
         }
         let name = if name.trim().is_empty() { default_name(kind, target) } else { clean_name(name)? };
         let existing = self.profile(profile).ok_or(ModelError::NoSuchProfile(profile.0))?;
@@ -507,6 +515,20 @@ mod tests {
         assert!(document.add_rule(active, RuleKind::Folder, r"C:\Program Files\Mozilla Firefox\firefox.exe", "").is_ok());
         let games = document.profiles[1].id;
         assert!(matches!(document.add_rule(games, RuleKind::Folder, "D:/Steam", ""), Err(ModelError::Duplicate(_))));
+    }
+
+    #[test]
+    fn a_path_that_depends_on_the_current_directory_is_refused() {
+        let mut document = Document::default();
+        let active = document.active;
+        for target in ["game.exe", r".\game.exe", ".", "C:", "C:game.exe", r"\Games\game.exe"] {
+            for kind in [RuleKind::Exe, RuleKind::Folder] {
+                assert_eq!(document.add_rule(active, kind, target, ""), Err(ModelError::IncompletePath), "{target}");
+            }
+        }
+        for target in [r"C:\", "D:/Games", r"\\server\share\games"] {
+            assert!(document.add_rule(active, RuleKind::Folder, target, "").is_ok(), "{target}");
+        }
     }
 
     #[test]

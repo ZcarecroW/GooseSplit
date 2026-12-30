@@ -6,13 +6,15 @@
 
 use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use goosesplit_core::{RuleId, UpdateMode};
 use goosesplit_engine::{Session, commands};
+use goosesplit_splitdrv::Agent;
 use goosesplit_winsys::files::write_atomic;
 use goosesplit_winsys::update::Version;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::backend::{Backend, Live, UpdateState};
 
@@ -27,6 +29,29 @@ const FIREWALL_AGAIN: Duration = Duration::from_secs(30);
 /// How often, and with what pause, reading the configuration is tried again at the start.
 const READ_TRIES: u32 = 10;
 const READ_PAUSE: Duration = Duration::from_millis(50);
+/// How often the configuration file is looked at for a change made elsewhere, and how soon a
+/// failed save is tried again.
+const FILE_EVERY: Duration = Duration::from_secs(2);
+/// How often, and with what pause, saving is tried when the app closes. Short: Windows may be
+/// waiting for the app to end.
+const LAST_SAVE_TRIES: u32 = 5;
+const LAST_SAVE_PAUSE: Duration = Duration::from_millis(50);
+/// Most messages kept while nobody can see them.
+const MAX_NOTICES: usize = 5;
+
+/// Tells one state of the configuration file from another: when it was written, and its length.
+type Stamp = (SystemTime, u64);
+
+/// Whether the configuration file could be read when it was last looked at. While it cannot,
+/// nothing is written: what is in it is the user's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Readable {
+    Yes,
+    /// Not since the start: this session does not know the user's rules.
+    NotYet,
+    /// It was damaged while the app ran: this session still has the rules as they were.
+    NoLonger,
+}
 
 /// The one object that holds the app's state.
 pub struct Controller {
@@ -38,17 +63,25 @@ pub struct Controller {
     pub window_visible: bool,
     /// Where the configuration is saved. `None`: nowhere (tests, offscreen rendering).
     config: Option<PathBuf>,
-    /// The configuration file exists but could not be read. Until it can, nothing is written:
-    /// the rules in it are the user's, and this session does not know them.
-    unread: bool,
-    /// The revision the backend and the file last saw.
+    readable: Readable,
+    /// Since when the unreadable file has been gone. A program that replaces a file by deleting
+    /// it first leaves a gap, so one look is not enough to call it removed.
+    gone_since: Option<Instant>,
+    /// The file does not hold this session's configuration although nothing was changed here: it
+    /// was damaged by somebody else.
+    rewrite: bool,
+    /// When saving was last tried, and the failure the user was told about.
+    save_tried: Option<Instant>,
+    save_failure: Option<String>,
+    /// The revision the backend last saw.
     synced: Option<u64>,
     /// The autostart setting last handed to Windows: (start with Windows, start minimized).
     autostart: Option<(bool, bool)>,
-    /// The configuration file's modification time after this app last wrote or read it.
-    written: Option<std::time::SystemTime>,
+    /// The configuration file as this app last wrote or read it. Anything else found there was
+    /// written by somebody else.
+    written: Option<Stamp>,
     /// When the file was last checked for a change made elsewhere.
-    checked: Option<std::time::Instant>,
+    checked: Option<Instant>,
     /// What the firewall was last asked about (the programs of the rules in effect, the direct
     /// adapter), and when.
     firewall_for: Option<(u64, Option<u32>)>,
@@ -77,7 +110,11 @@ impl Controller {
             live: Live::default(),
             window_visible: true,
             config: None,
-            unread: false,
+            readable: Readable::Yes,
+            gone_since: None,
+            rewrite: false,
+            save_tried: None,
+            save_failure: None,
             synced: None,
             autostart: None,
             written: None,
@@ -117,15 +154,18 @@ impl Controller {
     /// hands it to `backend`.
     pub fn open(config: PathBuf, backend: Backend) -> Self {
         let mut live = Live::default();
-        let mut unread = false;
-        let mut written = modified(&config);
+        let mut readable = Readable::Yes;
+        let mut written = stamp(&config).ok().flatten();
         let session = match read_patiently(&config) {
             Ok(bytes) => Session::load(&bytes).unwrap_or_else(|error| {
                 // Keep the damaged file for the user and start fresh rather than refuse to start.
                 let notice = match set_aside(&config) {
-                    Ok(aside) => format!("The configuration could not be read ({error}). It was moved to {}.", aside.display()),
+                    Ok(aside) => {
+                        written = None;
+                        format!("The configuration could not be read ({error}). It was moved to {}.", aside.display())
+                    }
                     Err(why) => {
-                        unread = true;
+                        readable = Readable::NotYet;
                         format!("The configuration could not be read ({error}) and not be moved aside ({why}). Changes are not saved until it is repaired or removed.")
                     }
                 };
@@ -136,7 +176,7 @@ impl Controller {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Session::default(),
             // It is there, but somebody holds it or forbids it. Writing would destroy it.
             Err(error) => {
-                unread = true;
+                readable = Readable::NotYet;
                 written = None;
                 live.notices.push((format!("The configuration could not be opened ({error}). Your rules load as soon as it can be; until then nothing is saved."), true));
                 Session::default()
@@ -145,7 +185,7 @@ impl Controller {
         let autostart = Some((session.document().settings.autostart, session.document().settings.start_minimized));
         live.installed_folder = backend.installed_folder();
         live.autostart_unsafe = backend.autostart_unsafe();
-        let mut controller = Self { session, backend, live, config: Some(config), unread, autostart, written, ..Self::headless() };
+        let mut controller = Self { session, backend, live, config: Some(config), readable, autostart, written, ..Self::headless() };
         controller.backend.query_autostart();
         controller.sync();
         controller
@@ -156,9 +196,15 @@ impl Controller {
     ///
     /// Any command but the renaming itself ends an open typing run first: it is a step of its own,
     /// takes effect at once and is not taken back by an Escape in the text field.
+    ///
+    /// The command builds on what the file says now, so a change the CLI made a moment ago is
+    /// kept. Not within a typing run: a reload would cut it into one undo step per key.
     pub fn run(&mut self, id: &str, params: Value) -> Option<Value> {
         if id != commands::RULE_RENAME {
             self.end_typing(true);
+        }
+        if !self.session.in_gesture() {
+            self.reload();
         }
         let session = &mut self.session;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.execute(id, &params)));
@@ -183,17 +229,36 @@ impl Controller {
         self.session.document().enabled
     }
 
-    /// Flips the main switch. For the notification-area menu.
+    /// Flips the main switch as the user sees it: when the CLI has just switched it off too, it
+    /// stays off.
     pub fn toggle_enabled(&mut self) {
-        self.run(commands::SPLIT_SET_ENABLED, Value::Null);
+        self.run(commands::SPLIT_SET_ENABLED, json!({ "enabled": !self.enabled() }));
     }
 
-    /// Brings the file, the driver and Windows in line with the configuration, if it changed.
+    /// The driver agent, for a way out that cannot wait for this controller. `None` without a driver.
+    pub fn agent(&self) -> Option<Arc<Agent>> {
+        self.backend.agent()
+    }
+
+    /// Brings the driver, Windows and the file in line with the configuration, if it changed.
     /// A typing run is saved once, when it ends.
     pub fn sync(&mut self) {
         if self.session.in_gesture() || self.synced == Some(self.session.revision()) {
             return;
         }
+        // The driver first: it must not wait for a disk.
+        self.apply();
+        if self.session.is_dirty() {
+            self.save();
+            if self.synced != Some(self.session.revision()) {
+                // The file had been changed elsewhere, and that configuration counts now.
+                self.apply();
+            }
+        }
+    }
+
+    /// Hands the configuration to the driver and to Windows.
+    fn apply(&mut self) {
         self.synced = Some(self.session.revision());
         let document = self.session.document();
         self.backend.set_rules(document.enabled, &document.settings.tunnel, document.active_profile().rules.clone());
@@ -202,57 +267,141 @@ impl Controller {
             self.backend.set_autostart(wanted.0, wanted.1);
         }
         self.autostart = Some(wanted);
-        if self.unread {
-            if self.session.is_dirty() {
-                self.live.notices.push(("This change is not saved: the configuration file still cannot be read.".to_owned(), true));
+    }
+
+    /// Writes the configuration file. The one place that does: it never writes over a file it
+    /// could not read, nor over a change somebody else made since this app last saw the file.
+    fn save(&mut self) {
+        let Some(config) = self.config.clone() else { return };
+        if self.readable != Readable::Yes {
+            self.live.notices.push(("This change is not saved: the configuration file still cannot be read.".to_owned(), true));
+            return;
+        }
+        self.save_tried = Some(Instant::now());
+        let outcome = self.session.save().map_err(|error| error.to_string()).and_then(|bytes| match stamp(&config) {
+            Ok(now) if now.is_some() && now != self.written => Ok(None),
+            Ok(_) => write_atomic(&config, &bytes).map(|()| Some(bytes)).map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        });
+        match outcome {
+            Ok(Some(bytes)) => {
+                self.session.mark_saved();
+                self.rewrite = false;
+                self.save_failure = None;
+                self.written = stamp_of(&config, &bytes);
             }
-        } else if let Some(config) = self.config.clone() {
-            match self
-                .session
-                .save()
-                .map_err(|error| error.to_string())
-                .and_then(|bytes| write_atomic(&config, &bytes).map_err(|error| error.to_string()))
-            {
-                Ok(()) => {
-                    self.session.mark_saved();
-                    self.written = modified(&config);
-                }
-                Err(error) => self.live.notices.push((format!("The configuration could not be saved: {error}"), true)),
+            Ok(None) => self.reload(),
+            // It is tried again and again: said once.
+            Err(error) if self.save_failure.as_ref() == Some(&error) => {}
+            Err(error) => {
+                self.live.notices.push((format!("The configuration could not be saved: {error}. It is tried again until it works."), true));
+                self.save_failure = Some(error);
             }
         }
     }
 
+    /// Whether the file lacks something that may be written to it now.
+    fn save_due(&self) -> bool {
+        self.config.is_some() && self.readable == Readable::Yes && !self.session.in_gesture() && (self.session.is_dirty() || self.rewrite)
+    }
+
     /// Takes over a configuration that another program (the CLI) wrote since this app last
-    /// touched the file. Looks at the file at most every two seconds.
-    fn reload_if_changed(&mut self) {
-        /// How often the file is looked at.
-        const EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+    /// touched the file, and says so.
+    fn reload(&mut self) {
         let Some(config) = self.config.clone() else { return };
-        // What is being typed right now is not lost to a reload; a field that only has focus may be.
-        if self.session.gesture_changed() || self.checked.is_some_and(|checked| checked.elapsed() < EVERY) {
-            return;
-        }
-        self.checked = Some(std::time::Instant::now());
-        let now = modified(&config);
-        if now.is_none() || now == self.written {
+        let now = match stamp(&config) {
+            Ok(Some(now)) => now,
+            Ok(None) => return self.file_is_gone(),
+            Err(_) => return,
+        };
+        self.gone_since = None;
+        if Some(now) == self.written {
             return;
         }
         // Held by its writer right now: the next look reads it.
         let Ok(bytes) = std::fs::read(&config) else { return };
-        self.written = now;
-        match Session::load(&bytes) {
-            Ok(session) if self.unread || session.document() != self.session.document() => {
-                if std::mem::take(&mut self.unread) {
-                    // These settings are the ones Windows was given before, not a change.
-                    self.autostart = None;
+        self.written = Some(now);
+        let session = match Session::load(&bytes) {
+            Ok(session) => session,
+            Err(error) => {
+                // It stays where it is: the user may have it open in an editor.
+                if self.readable == Readable::Yes {
+                    self.readable = Readable::NoLonger;
+                    self.rewrite = true;
                 }
-                self.typing = None;
-                self.session = session;
-                self.synced = None;
-                self.live.notices.push(("The configuration was changed outside the app and has been reloaded.".to_owned(), false));
+                let text =
+                    format!("The changed configuration file could not be read: {error}. Changes are not saved until it is repaired or removed.");
+                self.live.notices.push((text, true));
+                return;
             }
-            Ok(_) => {}
-            Err(error) => self.live.notices.push((format!("The changed configuration file could not be read: {error}"), true)),
+        };
+        self.rewrite = false;
+        self.save_failure = None;
+        if std::mem::replace(&mut self.readable, Readable::Yes) == Readable::NotYet {
+            // These settings are the ones Windows was given before, not a change.
+            self.autostart = None;
+        } else if session.document() == self.session.document() {
+            self.session.mark_saved();
+            return;
+        }
+        let lost = self.session.is_dirty();
+        let selected = self.session.selected().and_then(|id| self.session.document().rule(id).cloned());
+        self.typing = None;
+        self.session = session;
+        self.synced = None;
+        // The selection stays where it still means the same rule.
+        if let Some(old) = selected
+            && self.session.document().rule(old.id).is_some_and(|rule| rule.same_target(old.kind, &old.target))
+        {
+            // Refused when the rule is not in the active profile: then nothing is selected.
+            let _ = self.session.execute(commands::RULE_SELECT, &json!({ "id": old.id.0 }));
+        }
+        self.live.notices.push(if lost {
+            ("The configuration was changed outside the app and has been reloaded. Your last change here was not kept.".to_owned(), true)
+        } else {
+            ("The configuration was changed outside the app and has been reloaded.".to_owned(), false)
+        });
+    }
+
+    /// The configuration file is not there. When it could not be read before, the user has
+    /// removed it as told, and this session's configuration may be saved again.
+    fn file_is_gone(&mut self) {
+        if self.readable == Readable::Yes {
+            return;
+        }
+        if self.gone_since.get_or_insert_with(Instant::now).elapsed() >= FILE_EVERY {
+            self.readable = Readable::Yes;
+            self.gone_since = None;
+            // The same file put back is news again.
+            self.written = None;
+        }
+    }
+
+    /// Looks after the file every [`FILE_EVERY`]: takes over what changed there and saves what
+    /// could not be saved before.
+    fn upkeep_file(&mut self) {
+        // What is being typed right now is not lost to a reload; a field that only has focus may be.
+        if !self.session.gesture_changed() && self.checked.is_none_or(|checked| checked.elapsed() >= FILE_EVERY) {
+            self.checked = Some(Instant::now());
+            self.reload();
+        }
+        self.sync();
+        if self.save_due() && self.save_tried.is_none_or(|tried| tried.elapsed() >= FILE_EVERY) {
+            self.save();
+            self.sync();
+        }
+    }
+
+    /// Keeps the messages nobody has seen yet to a few: each text once, errors rather than others.
+    fn tidy_notices(&mut self) {
+        let notices = &mut self.live.notices;
+        for notice in std::mem::take(notices) {
+            notices.retain(|earlier| earlier.0 != notice.0);
+            notices.push(notice);
+        }
+        while notices.len() > MAX_NOTICES {
+            let oldest = notices.iter().position(|(_, error)| !error).unwrap_or(0);
+            notices.remove(oldest);
         }
     }
 
@@ -262,11 +411,11 @@ impl Controller {
         if !self.window_visible {
             self.end_typing(true);
         }
-        self.reload_if_changed();
-        self.sync();
+        self.upkeep_file();
         self.backend.poll(&mut self.live);
         self.upkeep_updates();
         self.upkeep_firewall();
+        self.tidy_notices();
     }
 
     /// Reads the firewall's rules for the programs in effect again.
@@ -361,16 +510,38 @@ impl Controller {
         }
     }
 
-    /// Lets go of the driver. Call before the process exits.
+    /// Lets go of the driver, then saves what is not saved yet. Call before the process exits.
+    /// The driver comes first: Windows may end the process at any moment, and a driver left
+    /// engaged is worse than a lost change.
     pub fn shutdown(&mut self) {
+        self.backend.shutdown();
         self.end_typing(true);
         self.sync();
-        self.backend.shutdown();
+        for _ in 1..LAST_SAVE_TRIES {
+            if !self.save_due() {
+                break;
+            }
+            std::thread::sleep(LAST_SAVE_PAUSE);
+            self.save();
+        }
     }
 }
 
-fn modified(path: &Path) -> Option<std::time::SystemTime> {
-    std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
+/// The state of the file at `path`; `None` when there is no such file.
+fn stamp(path: &Path) -> std::io::Result<Option<Stamp>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some((metadata.modified()?, metadata.len()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The state of the file at `path` that this app has just written as `bytes`. `None` when somebody
+/// else has written it since: then the next look reads it.
+fn stamp_of(path: &Path, bytes: &[u8]) -> Option<Stamp> {
+    let stamp = stamp(path).ok().flatten();
+    // Read after the look: if it still holds these bytes, the look saw them too.
+    std::fs::read(path).is_ok_and(|found| found == bytes).then_some(stamp).flatten()
 }
 
 /// Reads a file that a virus scanner, a backup or the CLI may hold for a moment.
@@ -399,6 +570,182 @@ fn set_aside(config: &Path) -> std::io::Result<PathBuf> {
 mod tests {
     use super::*;
     use goosesplit_winsys::update::{Asset, Release};
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    /// A configuration file of a test's own, removed with it.
+    struct Config(PathBuf);
+
+    impl Config {
+        fn new(test: &str) -> Self {
+            let folder = std::env::temp_dir().join(format!("goosesplit-controller-test-{}-{test}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            Self(folder.join("config.gsplit"))
+        }
+
+        fn open(&self) -> Controller {
+            Controller::open(self.0.clone(), Backend::headless())
+        }
+
+        /// The names of the rules in the file.
+        fn saved(&self) -> Vec<String> {
+            names(&Session::load(&std::fs::read(&self.0).unwrap()).unwrap())
+        }
+
+        /// Adds a rule the way the CLI does: reads the file, changes it, writes it.
+        fn cli_adds(&self, name: &str) {
+            let mut session = Session::load(&std::fs::read(&self.0).unwrap()).unwrap();
+            session.execute(commands::RULE_ADD, &rule(name)).unwrap();
+            write_atomic(&self.0, &session.save().unwrap()).unwrap();
+        }
+    }
+
+    impl Drop for Config {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+        }
+    }
+
+    fn rule(name: &str) -> Value {
+        json!({ "kind": "exe", "target": format!(r"C:\apps\{name}.exe"), "name": name })
+    }
+
+    fn names(session: &Session) -> Vec<String> {
+        session.document().active_profile().rules.iter().map(|rule| rule.name.clone()).collect()
+    }
+
+    /// The upkeep as if its waiting times had passed.
+    fn tick_later(controller: &mut Controller) {
+        controller.checked = None;
+        controller.save_tried = None;
+        controller.gone_since = controller.gone_since.map(|since| since - FILE_EVERY);
+        controller.tick();
+    }
+
+    fn errors(controller: &Controller) -> usize {
+        controller.live.notices.iter().filter(|(_, error)| *error).count()
+    }
+
+    #[test]
+    fn a_change_by_the_cli_is_built_upon_and_never_written_over() {
+        // Found by review: the app wrote its own copy back after every reload and before it had
+        // noticed a change, and the CLI's rule was gone.
+        let config = Config::new("conflict");
+        let mut controller = config.open();
+        assert!(!config.0.exists(), "opening writes nothing");
+        controller.run(commands::RULE_ADD, rule("one"));
+        config.cli_adds("two");
+        // The upkeep has not looked yet.
+        controller.run(commands::RULE_ADD, rule("three"));
+        assert_eq!(config.saved(), ["one", "two", "three"]);
+        assert_eq!(errors(&controller), 0);
+
+        // The selection survives a reload, and the reload itself writes nothing.
+        config.cli_adds("four");
+        let before = stamp(&config.0).unwrap();
+        tick_later(&mut controller);
+        assert_eq!(names(&controller.session), ["one", "two", "three", "four"]);
+        let selected = controller.session.selected().and_then(|id| controller.session.document().rule(id)).map(|rule| rule.name.clone());
+        assert_eq!(selected.as_deref(), Some("three"));
+        assert_eq!(stamp(&config.0).unwrap(), before);
+
+        // A typing run cannot be built upon the change: the file wins, and the user is told.
+        controller.begin_typing(egui::Id::unique("name"));
+        controller.run(commands::RULE_RENAME, json!({ "name": "third" }));
+        config.cli_adds("five");
+        controller.end_typing(true);
+        assert_eq!(config.saved(), ["one", "two", "three", "four", "five"]);
+        assert_eq!(names(&controller.session), config.saved());
+        assert_eq!(errors(&controller), 1);
+    }
+
+    #[test]
+    fn a_file_damaged_while_the_app_runs_is_left_alone_until_it_is_repaired_or_removed() {
+        let config = Config::new("damaged");
+        let mut controller = config.open();
+        controller.run(commands::RULE_ADD, rule("one"));
+        let good = std::fs::read(&config.0).unwrap();
+        let damaged = b"{ \"format\": \"goosesplit\"";
+        std::fs::write(&config.0, damaged).unwrap();
+        tick_later(&mut controller);
+        assert_eq!(errors(&controller), 1);
+        controller.run(commands::RULE_ADD, rule("two"));
+        tick_later(&mut controller);
+        assert_eq!(std::fs::read(&config.0).unwrap(), damaged);
+        assert_eq!(errors(&controller), 2, "the user is told that the change is not saved");
+
+        // Repaired: what the file says counts, and it is saved to again.
+        std::fs::write(&config.0, &good).unwrap();
+        tick_later(&mut controller);
+        assert_eq!(names(&controller.session), ["one"]);
+        controller.run(commands::RULE_ADD, rule("three"));
+        assert_eq!(config.saved(), ["one", "three"]);
+
+        // Removed: the rules the app still has are saved, but not into the gap that a program
+        // leaves which deletes the file and writes it again.
+        std::fs::write(&config.0, damaged).unwrap();
+        tick_later(&mut controller);
+        std::fs::remove_file(&config.0).unwrap();
+        tick_later(&mut controller);
+        assert!(!config.0.exists());
+        tick_later(&mut controller);
+        assert_eq!(config.saved(), ["one", "three"]);
+    }
+
+    #[test]
+    fn an_unreadable_file_that_is_removed_does_not_stop_saving_for_good() {
+        // Found by review: only a successful load ended "changes are not saved", although the
+        // message said that removing the file would do.
+        let config = Config::new("removed");
+        std::fs::write(&config.0, b"damaged").unwrap();
+        // Readable, but it cannot be moved aside.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&config.0).unwrap();
+        let mut controller = config.open();
+        assert_eq!(controller.readable, Readable::NotYet);
+        drop(held);
+        std::fs::remove_file(&config.0).unwrap();
+        tick_later(&mut controller);
+        tick_later(&mut controller);
+        assert!(!config.0.exists(), "nothing was changed, so there is nothing to save");
+        controller.run(commands::RULE_ADD, rule("one"));
+        assert_eq!(config.saved(), ["one"]);
+    }
+
+    #[test]
+    fn a_failed_save_is_reported_once_and_tried_again_also_on_the_way_out() {
+        let config = Config::new("retry");
+        let mut controller = config.open();
+        controller.run(commands::RULE_ADD, rule("one"));
+        // Others may read the file but not replace it, as with a backup.
+        let hold = || std::fs::OpenOptions::new().read(true).share_mode(1).open(&config.0).unwrap();
+        let held = hold();
+        controller.run(commands::RULE_ADD, rule("two"));
+        tick_later(&mut controller);
+        tick_later(&mut controller);
+        assert_eq!(errors(&controller), 1);
+        assert_eq!(config.saved(), ["one"]);
+        drop(held);
+        tick_later(&mut controller);
+        assert_eq!(config.saved(), ["one", "two"]);
+
+        let held = hold();
+        controller.run(commands::RULE_ADD, rule("three"));
+        drop(held);
+        controller.shutdown();
+        assert_eq!(config.saved(), ["one", "two", "three"]);
+    }
+
+    #[test]
+    fn unseen_messages_are_kept_to_a_few_without_dropping_an_error_for_a_remark() {
+        let mut controller = Controller::headless();
+        controller.live.notices.push(("damaged".to_owned(), true));
+        for n in 0..20 {
+            controller.live.notices.push(("damaged again".to_owned(), true));
+            controller.live.notices.push((format!("remark {n}"), false));
+        }
+        controller.tick();
+        let texts: Vec<&str> = controller.live.notices.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(texts, ["damaged", "remark 17", "remark 18", "damaged again", "remark 19"]);
+    }
 
     #[test]
     fn a_failed_install_is_forgotten_and_not_caught_up_on_when_the_version_is_found_again() {

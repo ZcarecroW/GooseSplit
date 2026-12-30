@@ -272,10 +272,12 @@ pub fn banner(ui: &mut Ui, tone: Tone, text: &str, actions: &[&str]) -> Option<u
     clicked
 }
 
-/// A small status word with a coloured dot before it. `None` is the quiet, neutral state.
+/// Radius of the dot before a status.
+const DOT: f32 = 3.5;
+
+/// A small status word with a coloured dot before it, on one line. `None` is the quiet, neutral
+/// state. For a sentence, or a text from Windows, use [`status_note`].
 pub fn status_dot(ui: &mut Ui, tone: Option<Tone>, text: &str) {
-    /// Radius of the dot.
-    const DOT: f32 = 3.5;
     let tokens = Tokens::get(ui.ctx());
     let ink = tone.map_or(tokens.text.faint, |tone| tone.colors(&tokens).fg);
     let font = FontId::new(tokens.font.label, egui::FontFamily::Proportional);
@@ -285,6 +287,23 @@ pub fn status_dot(ui: &mut Ui, tone: Option<Tone>, text: &str) {
     let dot = tone.map_or(tokens.line.control_edge, |tone| tone.colors(&tokens).solid);
     ui.painter().circle_filled(pos2(rect.left() + DOT, rect.center().y), DOT, dot);
     ui.painter().galley(pos2(rect.left() + 2.0 * DOT + tokens.space.inline, rect.center().y - galley.size().y / 2.0), galley, ink);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+}
+
+/// Like [`status_dot`], but wrapped at the width that is left, with the dot beside the first line.
+pub fn status_note(ui: &mut Ui, tone: Option<Tone>, text: &str) {
+    let tokens = Tokens::get(ui.ctx());
+    let ink = tone.map_or(tokens.text.faint, |tone| tone.colors(&tokens).fg);
+    let font = FontId::new(tokens.font.label, egui::FontFamily::Proportional);
+    let left = 2.0 * DOT + tokens.space.inline;
+    let galley = ui.painter().layout(text.to_owned(), font, ink, (ui.available_width() - left).max(0.0));
+    let line = galley.rows.first().map_or(0.0, |row| row.height());
+    // One line takes as much room as `status_dot` does.
+    let pad = ((tokens.size.control_sm - line) / 2.0).max(0.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(left + galley.size().x, galley.size().y + 2.0 * pad), Sense::hover());
+    let dot = tone.map_or(tokens.line.control_edge, |tone| tone.colors(&tokens).solid);
+    ui.painter().circle_filled(pos2(rect.left() + DOT, rect.top() + pad + line / 2.0), DOT, dot);
+    ui.painter().galley(pos2(rect.left() + left, rect.top() + pad), galley, ink);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
 }
 

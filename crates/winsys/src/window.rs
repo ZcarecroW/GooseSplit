@@ -4,16 +4,24 @@
 
 use std::ffi::OsStr;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
-use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, IsWindowVisible, MB_ICONERROR, MB_OK, MessageBoxW, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-    ShowWindow, WM_CLOSE, WM_ENDSESSION,
+    FindWindowW, IsIconic, IsWindowVisible, MB_ICONERROR, MB_OK, MessageBoxW, PostMessageW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SetForegroundWindow, ShowWindow, WM_CLOSE, WM_ENDSESSION,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
 use crate::util::wide;
+
+/// The class winit registers its windows under (its default, which eframe does not change on
+/// Windows). Look at it again when winit is updated: with another name [`Window::find`] finds nothing.
+const WINDOW_CLASS: PCWSTR = w!("Window Class");
 
 /// A top-level window, by its handle. The value is only an address-sized number: every use
 /// goes through Windows, which ignores handles that no longer name a window.
@@ -40,6 +48,12 @@ impl Window {
         let _ = unsafe { ShowWindow(self.hwnd(), SW_HIDE) };
     }
 
+    /// Minimizes the window to its taskbar button.
+    pub fn minimize(self) {
+        // SAFETY: the call takes a window handle by value and tolerates a stale one.
+        let _ = unsafe { ShowWindow(self.hwnd(), SW_MINIMIZE) };
+    }
+
     /// Asks the window to close, from any thread. A hidden window with [`Window::on_end_request`]
     /// takes that as the request to end the app.
     pub fn close(self) {
@@ -47,16 +61,23 @@ impl Window {
         let _ = unsafe { PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
 
+    pub fn is_minimized(self) -> bool {
+        // SAFETY: the call takes a window handle by value and tolerates a stale one.
+        unsafe { IsIconic(self.hwnd()) }.as_bool()
+    }
+
+    /// Whether the window is shown; a minimized one counts, it has its taskbar button.
     pub fn is_visible(self) -> bool {
         // SAFETY: the call takes a window handle by value and tolerates a stale one.
         unsafe { IsWindowVisible(self.hwnd()) }.as_bool()
     }
 
-    /// The top-level window with exactly this title, hidden ones included.
+    /// The app's top-level window with this title, hidden ones included. Only windows made by
+    /// winit count: Explorer's window for a folder `GooseSplit` can have the same title.
     pub fn find(title: &str) -> Option<Self> {
         let title = wide(OsStr::new(title));
-        // SAFETY: `title` is NUL-terminated and outlives the call; a null class matches any class.
-        let found = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) }.ok()?;
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        let found = unsafe { FindWindowW(WINDOW_CLASS, PCWSTR(title.as_ptr())) }.ok()?;
         (!found.is_invalid()).then_some(Self(found.0 as isize))
     }
 }
@@ -125,6 +146,22 @@ impl SingleInstance {
         }
         Some(Self(handle))
     }
+
+    /// Whether an instance has claimed the name. Unlike a claim that is let go at once, asking
+    /// cannot make an app that starts at this moment believe that it is the second one.
+    pub fn exists(name: &str) -> bool {
+        let name = wide(OsStr::new(name));
+        // SAFETY: `name` is NUL-terminated and outlives the call.
+        match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) } {
+            Ok(handle) => {
+                // SAFETY: the handle was just returned to this process and is closed once.
+                let _ = unsafe { CloseHandle(handle) };
+                true
+            }
+            // Any other failure (no access) is about a mutex that is there.
+            Err(error) => error.code() != ERROR_FILE_NOT_FOUND.to_hresult(),
+        }
+    }
 }
 
 impl Drop for SingleInstance {
@@ -163,7 +200,9 @@ pub fn on_signal(name: &str, then: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// Sends the signal `name` to a process waiting in [`on_signal`]. `false`: nobody is waiting.
+/// Sends the signal `name` to a process waiting in [`on_signal`]. `false`: nobody is waiting. That
+/// does not mean that no app is running: it listens only from shortly after its start until the
+/// first signal (see [`SingleInstance::exists`]).
 pub fn send_signal(name: &str) -> bool {
     let name = wide(OsStr::new(name));
     // SAFETY: `name` is NUL-terminated and outlives the call.
@@ -181,4 +220,20 @@ pub fn error_box(title: &str, text: &str) {
     let (title, text) = (wide(OsStr::new(title)), wide(OsStr::new(text)));
     // SAFETY: both strings are NUL-terminated and outlive the call; no owner window is given.
     let _ = unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONERROR) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_instance_exists_exactly_while_it_is_claimed() {
+        let name = format!("goosesplit-test-instance-{}", std::process::id());
+        assert!(!SingleInstance::exists(&name));
+        let claim = SingleInstance::claim(&name).expect("the first claim");
+        assert!(SingleInstance::exists(&name));
+        assert!(SingleInstance::claim(&name).is_none());
+        drop(claim);
+        assert!(!SingleInstance::exists(&name));
+    }
 }

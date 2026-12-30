@@ -175,7 +175,10 @@ pub fn invoke(app: &mut App, c: &mut Controller, ctx: &egui::Context, id: &str) 
                 add_rule(c, RuleKind::Folder, &path);
             }
         }
-        PROFILE_RENAME => app.dialog = Some(Dialog::RenameProfile { name: c.session.document().active_profile().name.clone() }),
+        PROFILE_RENAME => {
+            let profile = c.session.document().active_profile();
+            app.dialog = Some(Dialog::RenameProfile { id: profile.id, name: profile.name.clone() });
+        }
         VIEW_TOGGLE_MODE => app.ui.appearance = app.ui.appearance.next(),
         VIEW_APPEARANCE_SYSTEM => app.ui.appearance = Appearance::System,
         VIEW_APPEARANCE_LIGHT => app.ui.appearance = Appearance::Light,
@@ -192,9 +195,24 @@ pub fn invoke(app: &mut App, c: &mut Controller, ctx: &egui::Context, id: &str) 
         }
         HELP_UPDATES => c.check_for_updates(),
         HELP_ABOUT => app.dialog = Some(Dialog::About),
+        commands::SPLIT_SET_ENABLED => c.toggle_enabled(),
         _ => {
-            c.run(id, Value::Null);
+            c.run(id, shown_target(c, id));
         }
+    }
+}
+
+/// The parameters that name what the user sees. A command first loads what the CLI changed a
+/// moment ago; without them it could act on another profile than the one on screen.
+fn shown_target(c: &Controller, id: &str) -> Value {
+    let document = c.session.document();
+    match id {
+        commands::PROFILE_REMOVE | commands::PROFILE_DUPLICATE => json!({ "id": document.active }),
+        commands::RULE_SET_ENABLED => match c.session.selected().and_then(|selected| document.rule(selected)) {
+            Some(rule) => json!({ "id": rule.id, "enabled": !rule.enabled }),
+            None => Value::Null,
+        },
+        _ => Value::Null,
     }
 }
 
@@ -272,7 +290,8 @@ pub fn shortcuts(app: &mut App, c: &mut Controller, ctx: &egui::Context) {
     let mut table: Vec<(KeyboardShortcut, &'static str)> = CATALOG.iter().filter_map(|entry| Some((shortcut_of(entry)?, entry.id))).collect();
     // Ctrl+Shift+Z before Ctrl+Z: a shortcut also matches with extra Shift held.
     table.sort_by_key(|(shortcut, _)| std::cmp::Reverse(modifier_count(shortcut.modifiers)));
-    let typing = ctx.egui_wants_keyboard_input();
+    // Only a text field: a focused row, switch or button has no use for these keys.
+    let typing = ctx.text_edit_focused();
     for (shortcut, id) in table {
         // A bare key (Delete, F2) belongs to the text field while one is being edited.
         if typing && !shortcut.modifiers.command {

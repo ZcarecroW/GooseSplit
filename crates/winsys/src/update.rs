@@ -196,6 +196,12 @@ pub(crate) fn program_files() -> Option<PathBuf> {
     program_files.map(PathBuf::from)
 }
 
+/// The subfolder of the installation folder `folder` for files that an elevated process will use.
+/// [`clean_up`] empties it, and the MSI removes it when the app is uninstalled.
+pub(crate) fn updates_folder(folder: &Path) -> PathBuf {
+    folder.join(UPDATES)
+}
+
 /// Writes through to a file and hashes what passes.
 struct Hashing<W> {
     inner: W,
@@ -222,7 +228,7 @@ pub fn download(release: &Release, folder: &Path, current: &str, cancel: &Atomic
     let sums = String::from_utf8_lossy(&sums);
     let expected = expected_sha256(&sums, &release.installer.name).ok_or("The release's checksum list does not name the installer.")?;
 
-    let updates = folder.join(UPDATES);
+    let updates = updates_folder(folder);
     std::fs::create_dir_all(&updates).map_err(|error| format!("The folder {} could not be made: {error}", updates.display()))?;
     let target = updates.join(&release.installer.name);
     let partial = updates.join(format!("{}.part", release.installer.name));
@@ -263,7 +269,7 @@ pub fn download(release: &Release, folder: &Path, current: &str, cancel: &Atomic
 /// waits for this app to close, runs the installer and starts the new version (`--minimized`
 /// when `minimized`). The caller closes the app right after.
 pub fn start(installer: &Path, folder: &Path, minimized: bool) -> Result<(), String> {
-    let helper = folder.join(UPDATES).join(HELPER);
+    let helper = updates_folder(folder).join(HELPER);
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     std::fs::copy(&exe, &helper).map_err(|error| format!("The update helper could not be prepared: {error}"))?;
     let mut command = std::process::Command::new(&helper);
@@ -305,13 +311,14 @@ pub fn installer_succeeded(code: u32) -> bool {
 
 /// The installer log the helper writes.
 pub fn installer_log(folder: &Path) -> PathBuf {
-    folder.join(UPDATES).join("install.log")
+    updates_folder(folder).join("install.log")
 }
 
-/// Removes downloaded installers and the helper from an earlier update. Files in use (the helper
+/// Removes downloaded installers, the helper from an earlier update and anything else left in
+/// the `updates` folder, except the installer log. Files in use (the helper
 /// that just started this app) stay until the next start.
 pub fn clean_up(folder: &Path) {
-    let Ok(entries) = std::fs::read_dir(folder.join(UPDATES)) else { return };
+    let Ok(entries) = std::fs::read_dir(updates_folder(folder)) else { return };
     for entry in entries.flatten() {
         let keep = entry.file_name().eq_ignore_ascii_case("install.log");
         if !keep && entry.file_type().is_ok_and(|kind| kind.is_file()) {

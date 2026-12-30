@@ -84,14 +84,14 @@ fn an_empty_profile_offers_to_add_a_running_app_and_the_dialog_adds_the_picked_o
     // The list arrives from the backend later; here it is put in place by hand.
     {
         let mut controller = App::lock(&harness.state().controller);
-        controller.live.running_apps = goosesplit_ui_egui::backend::Loadable::Ready(vec![goosesplit_winsys::apps::RunningApp {
+        controller.live.running_apps = goosesplit_ui_egui::backend::Loadable::Ready(Arc::new([goosesplit_winsys::apps::RunningApp {
             pid: 7,
             exe: r"C:\apps\player.exe".into(),
             name: "Player".to_owned(),
             window_title: Some("Player".to_owned()),
             has_window: true,
             instances: 1,
-        }]);
+        }]));
     }
     harness.run();
     harness.get_by_label("Player").click();
@@ -323,13 +323,10 @@ fn a_configuration_that_cannot_be_opened_is_not_overwritten_and_loads_once_it_ca
     assert!(controller.session.document().active_profile().rules.is_empty());
     assert!(controller.live.notices.iter().any(|(_, error)| *error), "the user is not told");
     drop(held);
-    // The file is free again, but this session still does not know what is in it.
+    // The file is free again: the next change is made to what it says, not to the empty session.
     controller.run(commands::RULE_ADD, json!({ "kind": "exe", "target": r"C:\apps\browser.exe" }));
     assert_eq!(config.saved().active_profile().rules[0].name, "Games");
-    controller.tick();
     assert_eq!(controller.session.document().active_profile().rules[0].name, "Games");
-    // From here on it saves again.
-    controller.run(commands::RULE_ADD, json!({ "kind": "exe", "target": r"C:\apps\browser.exe" }));
     assert_eq!(config.saved().active_profile().rules.len(), 2);
 }
 
@@ -361,4 +358,120 @@ fn a_long_profile_name_leaves_room_for_the_toolbar() {
     harness.run();
     let profile = harness.get_by_role_and_label(Role::Button, name.trim()).rect();
     assert!(profile.width() < 220.0, "{profile:?}");
+}
+
+#[test]
+fn a_message_raised_while_the_window_is_hidden_is_shown_when_it_is_opened() {
+    // Found by review: hidden windows draw frames too, and the toast's five seconds passed unseen.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let shown = Arc::new(AtomicBool::new(false));
+    let mut harness = harness();
+    let answer = shown.clone();
+    harness.state_mut().services.window_shown = Some(Box::new(move || answer.load(Ordering::Relaxed)));
+    App::lock(&harness.state().controller).live.notices.push(("The update could not be installed.".to_owned(), true));
+    harness.run();
+    assert!(harness.query_by_label("The update could not be installed.").is_none());
+    shown.store(true, Ordering::Relaxed);
+    harness.step();
+    harness.step();
+    harness.get_by_label("The update could not be installed.");
+}
+
+#[test]
+fn a_start_in_the_notification_area_waits_for_the_icon_unless_the_window_is_opened() {
+    // Found by review: at sign-in Explorer's taskbar may not be there yet. Hiding once and giving
+    // up left the window minimized for the whole session, and updates never installed.
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    for (opened_by_user, expected_tries) in [(false, 3), (true, 1)] {
+        let (tries, minimized) = (Arc::new(AtomicU8::new(0)), Arc::new(AtomicBool::new(false)));
+        let mut harness = harness();
+        // The harness has drawn the first frames already; the app now behaves as if it had just started.
+        let (hide_tries, hide_minimized, is_minimized) = (tries.clone(), minimized.clone(), minimized.clone());
+        let app = harness.state_mut();
+        app.start_hidden = true;
+        app.services.window_minimized = Some(Box::new(move || is_minimized.load(Ordering::Relaxed)));
+        app.services.hide = Some(Box::new(move || {
+            hide_minimized.store(true, Ordering::Relaxed);
+            // The icon is there from the third try on.
+            hide_tries.fetch_add(1, Ordering::Relaxed) >= 2
+        }));
+        harness.step();
+        if opened_by_user {
+            minimized.store(false, Ordering::Relaxed);
+        }
+        for _ in 0..5 {
+            harness.step();
+        }
+        assert_eq!(tries.load(Ordering::Relaxed), expected_tries);
+        assert!(!harness.state().start_hidden);
+    }
+}
+
+#[test]
+fn delete_removes_the_selected_rule_from_a_focused_row_but_edits_in_the_name_field() {
+    let mut harness = harness();
+    harness.state_mut().run(commands::RULE_ADD, json!({ "kind": "folder", "target": r"D:\games", "name": "Games" }));
+    typing_a_name(&mut harness);
+    harness.key_press(egui::Key::Delete);
+    harness.run();
+    assert_eq!(rules(&harness).len(), 2, "Delete in a text field belongs to the text");
+
+    // By keyboard alone: focus a row, Space selects it, Delete removes it.
+    harness.get_by_label("Games").focus();
+    harness.run();
+    harness.key_press(egui::Key::Space);
+    harness.run();
+    harness.key_press(egui::Key::Delete);
+    harness.run();
+    assert_eq!(rules(&harness), [("Browser".to_owned(), true)]);
+}
+
+#[test]
+fn an_app_that_the_search_no_longer_lists_is_not_added() {
+    // Found by review: Enter after a new search added the app clicked before, which was off the list.
+    let mut harness = harness();
+    let app = |name: &str| goosesplit_winsys::apps::RunningApp {
+        pid: 7,
+        exe: format!(r"C:\apps\{name}.exe").into(),
+        name: name.to_owned(),
+        window_title: None,
+        has_window: true,
+        instances: 1,
+    };
+    App::lock(&harness.state().controller).live.running_apps = goosesplit_ui_egui::backend::Loadable::Ready(Arc::new([app("Discord"), app("Steam")]));
+    harness.state_mut().dialog = Some(Dialog::AddRunning { search: String::new(), picked: None });
+    harness.run();
+    harness.get_by_label("Discord").click();
+    harness.run();
+    let search = |harness: &mut Harness<'_, App>, text: &str| {
+        let Some(Dialog::AddRunning { search, .. }) = &mut harness.state_mut().dialog else { panic!("the dialog is closed") };
+        *search = text.to_owned();
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+    };
+    search(&mut harness, "steam");
+    assert!(harness.state().dialog.is_some());
+    assert!(rules(&harness).is_empty());
+    // The choice is back with the app.
+    search(&mut harness, "disc");
+    assert_eq!(rules(&harness), [("Discord".to_owned(), true)]);
+}
+
+#[test]
+fn a_long_rule_problem_wraps_inside_the_side_panel() {
+    // Found by review: it ran out of the panel and took the texts below it along.
+    let mut harness = harness();
+    let id = harness.state_mut().run(commands::RULE_ADD, json!({ "kind": "folder", "target": r"D:\games", "name": "Games" })).unwrap();
+    let rule = goosesplit_core::RuleId(id["id"].as_u64().unwrap());
+    let problem = "Only part of it is covered: too many files or subfolders. Add its subfolders as rules of their own.";
+    let resolved = goosesplit_winsys::resolve::Resolved { rule, exes: Vec::new(), problem: Some(problem.to_owned()) };
+    App::lock(&harness.state().controller).live.resolved.insert(rule, Arc::new(resolved));
+    harness.run();
+    let help = harness.get_by_label_contains("Processes started by an excluded program").rect();
+    let rects: Vec<egui::Rect> = harness.get_all_by_label(problem).map(|node| node.rect()).collect();
+    assert_eq!(rects.len(), 2, "in the list and in the panel");
+    for rect in rects.into_iter().chain([help]) {
+        assert!(rect.right() <= 1180.0, "{rect:?}");
+    }
 }
