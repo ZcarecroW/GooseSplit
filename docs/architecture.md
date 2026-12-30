@@ -135,7 +135,7 @@ The MSI removes the old version inside its own transaction (`MajorUpgrade Schedu
 
 The definition of the logon task is written to the same `updates` folder, not to the user's temporary folder: `schtasks` opens it again by its path, and a program without administrator rights could redirect a path it controls.
 
-`Controller::upkeep_updates` decides when: a check a minute after the start and every 12 hours; with "install automatically" a download at once and the installation while the window is hidden; otherwise only what the user clicks. Nothing asks for frames while the window is hidden, so the upkeep thread closes it the way Windows does at sign-out (`Window::close`, then `on_end_request`). After a failed installation the automatic mode waits for the user until the next start, so a broken installer is not run again and again. Only a copy installed with the MSI (in `Program Files\GooseSplit`) updates itself.
+`Controller::upkeep_updates` decides when: a check a minute after the start and every 12 hours, or 30 minutes after a check that failed; with "install automatically" a download at once and the installation while the window is hidden; otherwise only what the user clicks. Nothing asks for frames while the window is hidden, so the upkeep thread closes it the way Windows does at sign-out (`Window::close`, then `on_end_request`). After a failed installation the automatic mode waits for the user until the next start, so a broken installer is not run again and again. Only a copy installed with the MSI (in `Program Files\GooseSplit`) updates itself.
 
 ## Text and icons
 
