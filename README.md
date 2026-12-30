@@ -76,7 +76,7 @@ Settings → **Updates** offers three ways:
 - **Tell me about new versions** (the default): a bar at the top of the window offers *Install*, *What's new* and *Not now*.
 - **Do not look for new versions.** Help → **Check for updates** still asks when you want.
 
-GooseSplit asks GitHub a minute after it starts and then every 12 hours. Only a copy installed with the MSI updates itself; the portable copy tells you about a new version, and you download it.
+GooseSplit asks GitHub a minute after it starts and then every 12 hours, or half an hour after a try that failed. Only a copy installed with the MSI updates itself; the portable copy tells you about a new version, and you download it.
 
 What an update is trusted on: the installer comes over HTTPS from this repository's releases, must match the SHA-256 in the release's `SHA256SUMS.txt`, and is kept in `Program Files\GooseSplit\updates`, where only administrators can write, until Windows Installer runs it. The files are not code-signed. An update is exactly as trustworthy as a manual download from the releases page.
 

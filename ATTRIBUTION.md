@@ -4,7 +4,7 @@ Everything in this repository that is not GooseSplit's own work, with where it c
 
 | Path | What | Author | Source | Licence |
 |---|---|---|---|---|
-| `driver/x64/mullvad-split-tunnel.sys`, `.cat`, `.inf` | Split tunnel driver for Windows 1.3.0.0, signed binary, unmodified | Mullvad VPN AB | <https://github.com/mullvad/mullvadvpn-app-binaries> at `5b6f46cde692acb77ee74b37b9fd3f1678c45a52` (source: <https://github.com/mullvad/win-split-tunnel>) | GPL-3.0-or-later OR MPL-2.0 |
+| `driver/x64/mullvad-split-tunnel.sys`, `.cat`, `.inf` | Split tunnel driver for Windows 1.3.1.0, signed binary, unmodified | Mullvad VPN AB | <https://github.com/mullvad/mullvadvpn-app-binaries> at `123905c561566a4da4610a1e04f2380fe55c5afa` (source: <https://github.com/mullvad/win-split-tunnel>) | GPL-3.0-or-later OR MPL-2.0 |
 | `driver/LICENSE-GPL.md`, `driver/LICENSE-MPL.txt` | The driver's licence texts | Mullvad VPN AB / FSF / Mozilla | <https://github.com/mullvad/win-split-tunnel> | (licence texts) |
 | `crates/splitdrv/src/driver.rs` | Rewritten after the structure and buffer layouts of `talpid-core/src/split_tunnel/windows/driver.rs` | Mullvad VPN AB | <https://github.com/mullvad/mullvadvpn-app> | GPL-3.0-or-later |
 | `crates/ui-egui/assets/icons/*.svg` (21 icons) | Interface icons, Nucleo Core family, outline, 24 px grid; exported in white | Nucleo | <https://nucleoapp.com> | Nucleo licence (proprietary): may be used in this project; **not** GPL, and not to be extracted and redistributed as icons |

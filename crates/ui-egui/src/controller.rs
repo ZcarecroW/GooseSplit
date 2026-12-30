@@ -22,6 +22,8 @@ use crate::backend::{Backend, Live, UpdateState};
 const FIRST_UPDATE_CHECK: Duration = Duration::from_secs(60);
 /// Then one every this long.
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+/// But the next one comes this soon when a check failed (no connection yet, GitHub has trouble).
+const UPDATE_CHECK_RETRY: Duration = Duration::from_secs(30 * 60);
 
 /// A firewall report that names blocked programs is made again this often: the user may be adding
 /// the missing rules right now.
@@ -485,6 +487,10 @@ impl Controller {
     /// asked for happens.
     fn upkeep_updates(&mut self) {
         let mode = self.session.document().settings.updates;
+        // A failure that names a release is a download or an installation: not a matter of asking again.
+        if matches!(self.live.update, UpdateState::Failed { release: None, .. }) {
+            self.next_update_check = self.next_update_check.min(Instant::now() + UPDATE_CHECK_RETRY);
+        }
         if mode != UpdateMode::Off && Instant::now() >= self.next_update_check {
             self.next_update_check = Instant::now() + UPDATE_CHECK_EVERY;
             self.backend.check_update(&mut self.live, false);
@@ -745,6 +751,20 @@ mod tests {
         controller.tick();
         let texts: Vec<&str> = controller.live.notices.iter().map(|(text, _)| text.as_str()).collect();
         assert_eq!(texts, ["damaged", "remark 17", "remark 18", "damaged again", "remark 19"]);
+    }
+
+    #[test]
+    fn a_failed_update_check_is_repeated_soon() {
+        // Seen when GitHub answered with errors for a while: the next try came twelve hours later.
+        let mut controller = Controller::headless();
+        controller.next_update_check = Instant::now() + UPDATE_CHECK_EVERY;
+        controller.live.update = UpdateState::Failed { error: "HTTP status 504".to_owned(), release: None };
+        controller.tick();
+        let retry = controller.next_update_check;
+        assert!(retry <= Instant::now() + UPDATE_CHECK_RETRY);
+        // Looking at the failure again does not put the next try off.
+        controller.tick();
+        assert_eq!(controller.next_update_check, retry);
     }
 
     #[test]
