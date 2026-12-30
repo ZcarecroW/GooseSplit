@@ -96,17 +96,16 @@ fn filled(appearance: Appearance, tab: DockTab) -> App {
     {
         let mut controller = App::lock(&app.controller);
         let live = &mut controller.live;
-        live.status = engaged();
+        live.set_status(engaged());
         let steam_exes = ["steam.exe", r"bin\cef\steamwebhelper.exe", r"steamapps\common\Portal 2\portal2.exe", r"steamapps\common\Dota 2\dota2.exe"];
         let resolved = [
             (firefox, vec![PathBuf::from(FIREFOX)], None),
             (steam, steam_exes.iter().map(|exe| PathBuf::from(format!(r"{STEAM}\{exe}"))).collect(), None),
             (netflix, Vec::new(), Some("The app is not installed.".to_owned())),
         ];
-        for (rule, exes, problem) in resolved {
-            let rule = goosesplit_core::RuleId(rule);
-            live.resolved.insert(rule, Arc::new(Resolved { rule, exes, problem }));
-        }
+        live.set_resolved(
+            resolved.into_iter().map(|(rule, exes, problem)| Arc::new(Resolved { rule: goosesplit_core::RuleId(rule), exes, problem })),
+        );
         let remote = |ip: [u8; 4], port| Some(SocketAddr::from((ip, port)));
         let local = |ip: [u8; 4]| SocketAddr::from((ip, 51234));
         live.connections = vec![

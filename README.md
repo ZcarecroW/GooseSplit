@@ -100,6 +100,7 @@ The desktop app picks up configuration changes made by the CLI within a few seco
 
 ## What you should know
 
+- **A folder rule looks for new programs every minute**, in a folder with very many files less often, but at least every ten minutes.
 - **A folder rule looks 16 folders deep and takes at most 2000 programs.** A folder with more is marked in the list; use rules for the folders inside it.
 
 - **Any program that binds to the physical adapter on purpose can leave the VPN** while apps are excluded on a Windows VPN client connection, not only the apps on your list. This follows from clearing the "ignore default routes" flag described above. Ordinary programs do not do this.

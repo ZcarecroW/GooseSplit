@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use egui::{FontId, Rect, RichText, Sense, Ui, pos2, vec2};
 use goosesplit_core::{Rule, RuleKind};
 use goosesplit_engine::commands;
-use goosesplit_splitdrv::{DriverState, ExcludedProcess};
+use goosesplit_splitdrv::DriverState;
 use serde_json::{Value, json};
 
 use crate::app::App;
@@ -68,11 +68,6 @@ pub fn paint_app_icon(ui: &Ui, c: &Controller, exe: Option<&Path>, fallback: Ico
     icons::paint(ui, fallback, rect.center(), rect.width().min(t.size.icon_md), t.text.muted);
 }
 
-/// The excluded processes that run one of `exes`.
-pub fn running_of<'a>(c: &'a Controller, exes: &'a [PathBuf]) -> impl Iterator<Item = &'a ExcludedProcess> {
-    c.live.status.excluded.iter().filter(|process| exes.iter().any(|exe| exe.as_os_str().eq_ignore_ascii_case(process.image.as_os_str())))
-}
-
 /// What a rule is doing right now, in a few words.
 pub fn rule_status(c: &Controller, rule: &Rule) -> (Option<Tone>, String) {
     if !rule.enabled {
@@ -92,7 +87,7 @@ pub fn rule_status(c: &Controller, rule: &Rule) -> (Option<Tone>, String) {
         DriverState::Ready | DriverState::Unknown => return (None, tr("Starting…").to_owned()),
         _ => return (None, tr("Driver not ready").to_owned()),
     }
-    match resolved.map_or(0, |resolved| running_of(c, &resolved.exes).count()) {
+    match c.live.running(rule.id).len() {
         0 => (None, tr("Not running").to_owned()),
         n => (Some(Tone::Good), trn("Active: {n} process", "Active: {n} processes", n)),
     }

@@ -29,13 +29,9 @@ pub struct Resolved {
     pub problem: Option<String>,
 }
 
-/// Resolves each rule. Touches the file system and, for Store apps, the package manager: call
-/// it from a worker thread.
-pub fn resolve(rules: &[Rule]) -> Vec<Resolved> {
-    rules.iter().map(resolve_one).collect()
-}
-
-fn resolve_one(rule: &Rule) -> Resolved {
+/// Finds the programs behind a rule. Touches the file system and, for Store apps, the package
+/// manager; a folder with very many files takes seconds: call it from a worker thread.
+pub fn resolve(rule: &Rule) -> Resolved {
     let (exes, problem) = match rule.kind {
         // A rule from an imported or hand-edited configuration can hold anything.
         RuleKind::Exe | RuleKind::Folder if !Path::new(&rule.target).is_absolute() => (Vec::new(), Some(NOT_COMPLETE.to_owned())),
@@ -88,7 +84,7 @@ mod tests {
             (RuleKind::Exe, "C:game.exe"),
         ] {
             let rule = Rule { id: RuleId(1), kind, target: target.to_owned(), name: String::new(), enabled: true };
-            let resolved = resolve_one(&rule);
+            let resolved = resolve(&rule);
             assert_eq!((resolved.exes.len(), resolved.problem.as_deref()), (0, Some(NOT_COMPLETE)), "{target}");
         }
     }

@@ -17,14 +17,15 @@ use crate::backend::{FirewallView, Loadable};
 use crate::controller::Controller;
 use crate::i18n::{tr, trf, trn};
 use crate::icons::Icon;
-use crate::rules::{kind_name, rule_status, running_of};
+use crate::rules::{kind_name, rule_status};
 use crate::theme::{self, Tokens};
 use crate::widgets::{self, Tone, Variant};
 
 /// Seconds between two looks at the connections while their tab is open.
 const CONNECTIONS_EVERY: f64 = 2.0;
-/// Most programs listed for a folder or Store-app rule, and most blocked ones by the firewall report.
-const LISTED_PROGRAMS: usize = 200;
+/// Most lines of one list: a rule's programs and processes, blocked programs, open connections (a
+/// download manager has hundreds).
+const LISTED: usize = 200;
 
 const TABS: [(DockTab, &str); 4] =
     [(DockTab::Details, "Details"), (DockTab::Connections, "Connections"), (DockTab::Firewall, "Firewall"), (DockTab::Log, "Log")];
@@ -147,30 +148,32 @@ fn rule_details(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens, rule
         if resolved.is_none() {
             ui.label(faint(tr("Looking…"), t));
         }
-        for exe in exes.iter().take(LISTED_PROGRAMS) {
+        for exe in exes.iter().take(LISTED) {
             path_line(ui, exe, t);
         }
         and_more(ui, t, exes.len());
     }
-    let running: Vec<_> = running_of(c, exes).collect();
-    section(ui, &trf("Running now ({n})", &[("n", &running.len())]), t);
-    if running.is_empty() {
+    let running = c.live.running(rule.id);
+    let all = running.len();
+    section(ui, &trf("Running now ({n})", &[("n", &all)]), t);
+    if all == 0 {
         ui.label(faint(tr("None of its programs is running as an excluded process."), t));
     }
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = t.space.tight;
-        for process in running {
+        for process in running.into_iter().take(LISTED) {
             process_line(ui, t, process.pid, &process.image, "");
         }
+        and_more(ui, t, all);
     });
     ui.add_space(t.space.item);
     ui.label(faint(tr("Processes started by an excluded program go around the VPN too. A connection that was open before the rule existed moves over when it is opened again."), t));
 }
 
-/// Says how many of `all` programs a list cut at [`LISTED_PROGRAMS`] leaves out.
+/// Says how many of `all` lines a list cut at [`LISTED`] leaves out.
 fn and_more(ui: &mut Ui, t: &Tokens, all: usize) {
-    if all > LISTED_PROGRAMS {
-        ui.label(faint(trf("and {n} more", &[("n", &(all - LISTED_PROGRAMS))]), t));
+    if all > LISTED {
+        ui.label(faint(trf("and {n} more", &[("n", &(all - LISTED))]), t));
     }
 }
 
@@ -182,9 +185,10 @@ fn all_excluded(c: &Controller, ui: &mut Ui, t: &Tokens) {
         ui.label(faint(tr("No process."), t));
     }
     ui.spacing_mut().item_spacing.y = t.space.tight;
-    for process in excluded {
+    for process in excluded.iter().take(LISTED) {
         process_line(ui, t, process.pid, &process.image, if process.inherited { tr("started by an excluded app") } else { "" });
     }
+    and_more(ui, t, excluded.len());
 }
 
 fn connections(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
@@ -219,7 +223,7 @@ fn connections(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
     if status.excluded.is_empty() {
         ui.label(faint(tr("No excluded app is running."), t));
     }
-    for connection in shown {
+    for connection in shown.iter().take(LISTED) {
         let Some(remote) = connection.remote else { continue };
         let image = status.excluded.iter().find(|process| process.pid == connection.pid).map(|process| process.image.clone());
         let name = image.as_deref().and_then(Path::file_name).map_or_else(|| connection.pid.to_string(), |name| name.to_string_lossy().into_owned());
@@ -234,6 +238,7 @@ fn connections(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
         });
         ui.label(RichText::new(format!("{proto}  {remote}")).family(egui::FontFamily::Monospace).size(t.font.mono).color(t.text.faint));
     }
+    and_more(ui, t, shown.len());
     ui.add_space(t.space.item);
     ui.label(faint(tr("\"VPN\" on an excluded app is a connection from before the rule applied. It moves over when the app opens it again."), t));
 }
@@ -317,7 +322,7 @@ fn firewall_report(c: &mut Controller, ui: &mut Ui, t: &Tokens, view: &FirewallV
         )
     };
     ui.label(muted(how, t));
-    for exe in blocked.iter().take(LISTED_PROGRAMS) {
+    for exe in blocked.iter().take(LISTED) {
         ui.horizontal(|ui| {
             let label = trf("Copy the path of {name}", &[("name", &exe.file_name().unwrap_or_default().to_string_lossy())]);
             if widgets::icon_button(ui, Icon::Copy, &label, t.size.control_md, false).clicked() {
@@ -340,6 +345,7 @@ fn log(c: &Controller, ui: &mut Ui, t: &Tokens) {
     // Newest first: what just happened is what people look for.
     for line in lines.iter().rev() {
         let ink = match line.level {
+            LogLevel::Detail => t.text.faint,
             LogLevel::Info => t.text.muted,
             LogLevel::Warning => t.status.warn.fg,
             LogLevel::Error => t.status.bad.fg,

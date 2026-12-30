@@ -466,7 +466,7 @@ fn a_long_rule_problem_wraps_inside_the_side_panel() {
     let rule = goosesplit_core::RuleId(id["id"].as_u64().unwrap());
     let problem = "Only part of it is covered: too many files or subfolders. Add its subfolders as rules of their own.";
     let resolved = goosesplit_winsys::resolve::Resolved { rule, exes: Vec::new(), problem: Some(problem.to_owned()) };
-    App::lock(&harness.state().controller).live.resolved.insert(rule, Arc::new(resolved));
+    App::lock(&harness.state().controller).live.set_resolved([Arc::new(resolved)]);
     harness.run();
     let help = harness.get_by_label_contains("Processes started by an excluded program").rect();
     let rects: Vec<egui::Rect> = harness.get_all_by_label(problem).map(|node| node.rect()).collect();

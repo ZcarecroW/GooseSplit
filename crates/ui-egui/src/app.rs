@@ -33,9 +33,9 @@ const TOAST_OFFSET: f32 = 48.0;
 /// The frame at which a window that starts hidden is hidden: the first one after it appeared.
 const FRAMES_BEFORE_HIDING: u8 = 2;
 /// A window that should start hidden but could not be hidden yet (no notification-area icon while
-/// Explorer is still starting) tries again this often, for at most [`HIDE_TRIES`] times.
+/// Explorer is still starting) tries again at least this often, for as long as [`HIDE_FOR`].
 const HIDE_RETRY: Duration = Duration::from_secs(1);
-const HIDE_TRIES: u8 = 120;
+const HIDE_FOR: Duration = Duration::from_secs(120);
 /// The window redraws at least this often while it is shown.
 const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Below this window width the toolbar's add buttons show icons only.
@@ -195,8 +195,8 @@ pub struct App {
     applied: Option<(Mode, Density)>,
     /// Hide the window to the notification area as soon as it has appeared (`--minimized`).
     pub start_hidden: bool,
-    /// How often a start in the notification area has tried to hide the window.
-    hide_tries: u8,
+    /// Since when a start in the notification area has been trying to hide the window.
+    hiding_since: Option<Instant>,
     /// Frames drawn so far, up to the few that matter at the start.
     frames: u8,
     /// The window is really closing, not hiding.
@@ -242,7 +242,7 @@ impl App {
             toasts: Vec::new(),
             applied: None,
             start_hidden: false,
-            hide_tries: 0,
+            hiding_since: None,
             frames: 0,
             quitting: false,
             connections_asked: f64::NEG_INFINITY,
@@ -292,9 +292,10 @@ impl App {
             ctx.request_repaint();
         } else if self.start_hidden {
             // Minimized for want of an icon, and since then opened by the user: it stays open.
-            let opened = self.hide_tries > 0 && !self.is_minimized(ctx);
-            let done = opened || self.hide_tries >= HIDE_TRIES || self.services.hide.as_ref().is_none_or(|hide| hide());
-            self.hide_tries = self.hide_tries.saturating_add(1);
+            let opened = self.hiding_since.is_some() && !self.is_minimized(ctx);
+            let late = self.hiding_since.is_some_and(|since| since.elapsed() >= HIDE_FOR);
+            let done = opened || late || self.services.hide.as_ref().is_none_or(|hide| hide());
+            self.hiding_since.get_or_insert_with(Instant::now);
             self.start_hidden = !done;
             if !done {
                 ctx.request_repaint_after(HIDE_RETRY);
